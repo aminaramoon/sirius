@@ -65,6 +65,8 @@
 
 namespace cucascade::memory {
 class small_pinned_host_memory_resource;
+class pinned_host_mempool_resource;
+class numa_pinned_host_tcache_resource;
 class topology_index;
 }  // namespace cucascade::memory
 
@@ -1123,6 +1125,17 @@ class SiriusContext : public ClientContextState {
   std::unique_ptr<sirius::memory::numa_small_pinned_mr> small_pinned_allocator_;
   std::optional<sirius::memory::host_device_resource_view<sirius::memory::numa_small_pinned_mr>>
     small_pinned_allocator_view_{};
+  // The preferred cuDF pinned resource: a thread-caching allocator per host NUMA node over
+  // per-node CUDA memory pools, routed by the calling thread's node. Its memory is pinned by
+  // the driver and is NOT part of the HOST memory spaces, so cuDF's small host buffers no
+  // longer compete with spills, cache chunks and reactor staging for them. Built only where
+  // every visible GPU supports host-NUMA pools; otherwise the slab allocator above is used.
+  // The pool is declared first: the allocator returns its memory to it on destruction.
+  std::unique_ptr<cucascade::memory::pinned_host_mempool_resource> pinned_host_pool_;
+  std::unique_ptr<cucascade::memory::numa_pinned_host_tcache_resource> tcache_pinned_allocator_;
+  std::optional<
+    sirius::memory::host_device_resource_view<cucascade::memory::numa_pinned_host_tcache_resource>>
+    tcache_pinned_allocator_view_{};
   // Previous cuDF pinned resource and threshold — restored in release_resources() before the view
   // and allocator are destroyed to prevent dangling references.
   std::optional<rmm::host_device_async_resource_ref> prev_pinned_mr_{};

@@ -64,6 +64,8 @@
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/memory/common.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
+#include <cucascade/memory/numa_pinned_host_tcache_resource.hpp>
+#include <cucascade/memory/pinned_host_mempool_resource.hpp>
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 #include <cucascade/memory/small_pinned_host_memory_resource.hpp>
 #include <duckdb/common/allocator.hpp>
@@ -1238,7 +1240,35 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
   // the pageable H2D transfers that cuDF issues by default.
   {
     auto host_spaces = memory_manager_->get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
-    if (!host_spaces.empty()) {
+    // Preferred: the thread-caching allocator, one instance per host NUMA node, for requests of
+    // up to 32 KiB. It draws from per-node CUDA memory pools rather than from the HOST spaces.
+    if (!host_spaces.empty() && cucascade::memory::pinned_host_mempool_resource::is_supported()) {
+      constexpr std::size_t pinned_threshold = std::size_t{32} << 10;
+      cucascade::memory::pinned_host_mempool_config pool_config;
+      for (auto* host_space : host_spaces) {
+        pool_config.numa_nodes.push_back(host_space->get_device_id());
+      }
+      pinned_host_pool_ =
+        std::make_unique<cucascade::memory::pinned_host_mempool_resource>(std::move(pool_config));
+      cucascade::memory::numa_pinned_host_tcache_config tcache_config;
+      // cuDF also allocates and frees from its own threads, which are not pinned to a node.
+      tcache_config.policy = cucascade::memory::numa_thread_policy::migrating_threads;
+      tcache_config.tcache.small_threshold = pinned_threshold;
+      tcache_pinned_allocator_ =
+        std::make_unique<cucascade::memory::numa_pinned_host_tcache_resource>(
+          *pinned_host_pool_, std::move(tcache_config));
+      tcache_pinned_allocator_view_.emplace(
+        sirius::memory::make_host_device_resource_view_checked(tcache_pinned_allocator_.get()));
+      prev_pinned_threshold_ = cudf::get_allocate_host_as_pinned_threshold();
+      prev_pinned_mr_        = cudf::set_pinned_memory_resource(
+        rmm::host_device_async_resource_ref{*tcache_pinned_allocator_view_});
+      cudf::set_allocate_host_as_pinned_threshold(pinned_threshold);
+      SIRIUS_LOG_INFO(
+        "SiriusContext: cuDF pinned memory resource configured (thread-caching, {} NUMA node(s), "
+        "threshold {} B)",
+        host_spaces.size(),
+        pinned_threshold);
+    } else if (!host_spaces.empty()) {
       std::unordered_map<int, std::unique_ptr<cucascade::memory::small_pinned_host_memory_resource>>
         per_node_pools;
       int fallback_node = -1;
@@ -1456,6 +1486,9 @@ void SiriusContext::release_resources() noexcept
   // its owned_allocations_ will return blocks back to the fixed_size_host_memory_resource.
   small_pinned_allocator_view_.reset();
   small_pinned_allocator_.reset();
+  tcache_pinned_allocator_view_.reset();
+  tcache_pinned_allocator_.reset();
+  pinned_host_pool_.reset();
 
   memory_manager_.reset();
 
