@@ -300,19 +300,17 @@ void gpu_pipeline_executor::process_task(
       size_t freed    = 0;
       std::mutex reservation_mutex;
       try {
-        freed = _downgrade_executor
-                  ->request_downgrade([mem_space,
-                                       bytes_needs,
-                                       expected_residual,
-                                       &new_reservation,
-                                       &reservation_mutex]() {
-                    std::lock_guard<std::mutex> lock(reservation_mutex);
-                    if (new_reservation) { return true; }
-                    auto res = mem_space->make_reservation_or_null(bytes_needs, expected_residual);
-                    if (res && res->size() >= bytes_needs) { new_reservation = std::move(res); }
-                    return new_reservation != nullptr;
-                  })
-                  .get();
+        freed =
+          _downgrade_executor
+            ->request_downgrade(
+              [mem_space, bytes_needs, expected_residual, &new_reservation, &reservation_mutex]() {
+                std::lock_guard<std::mutex> lock(reservation_mutex);
+                if (new_reservation) { return true; }
+                auto res = mem_space->make_reservation_or_null(bytes_needs, expected_residual);
+                if (res && res->size() >= bytes_needs) { new_reservation = std::move(res); }
+                return new_reservation != nullptr;
+              })
+            .get();
       } catch (const std::exception& e) {
         if (_query_lifecycle.report_failure(std::current_exception(),
                                             pipe ? pipe->get_query_id() : make_query_id(0))) {
