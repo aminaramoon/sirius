@@ -33,7 +33,8 @@ load_balancing_scan_batch_coalescer::register_pipeline(
   op::scan::sirius_gpu_scan_operator* scan_op,
   std::shared_ptr<balancing_strategy> balancer,
   std::shared_ptr<readahead_scan_manager> readahead,
-  bool defer_prefetch_staging)
+  bool defer_prefetch_staging,
+  std::shared_ptr<sirius::io::leased_reads> leased_reads)
 {
   if (!scan_op) return nullptr;
 
@@ -50,6 +51,7 @@ load_balancing_scan_batch_coalescer::register_pipeline(
                                                            std::move(readahead));
 
   state->defer_prefetch_staging = defer_prefetch_staging;
+  state->leased_reads           = std::move(leased_reads);
   _pipeline_order.push_back(uid);
   auto state_ptr = state.get();
   _slots[uid]    = std::move(state);
@@ -81,6 +83,9 @@ void load_balancing_scan_batch_coalescer::register_coordinator_source(
     source.execution = provider_source.execution;
     source.try_claim = std::move(provider_source.try_claim);
     source.construct = [slot](std::unique_ptr<op::scan::scan_info> batch) {
+      // Before the split can be seen by anyone: its reads know from the start
+      // which path they take.
+      if (slot->leased_reads) { batch->set_leased_reads(slot->leased_reads); }
       auto device = slot->balancer->get_next_gpu(slot->pipeline_id);
       auto input  = std::make_unique<op::scan::scan_operator_input>(
         std::move(batch),

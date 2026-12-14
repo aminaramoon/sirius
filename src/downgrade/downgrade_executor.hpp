@@ -133,6 +133,26 @@ class downgrade_executor {
   /// the owner must pause before replacing/destroying a bound cache.
   void set_fs_cache(cucascade::io::cache::fs_cache* cache);
 
+  /// The pinned caches of path-routed backends (an `s3://` query's REST context has its own),
+  /// which draw on the same HOST spaces as the default-local one.  Their owner answers for
+  /// them as a set, because routed contexts come and go while the executor runs: each call
+  /// snapshots the caches alive at that moment and keeps them alive for its own duration.
+  struct routed_fs_caches {
+    /// Bytes those caches hold above their floors on HOST NUMA node @p numa_node.
+    std::function<std::size_t(int numa_node)> releasable;
+    /// Return up to @p bytes on @p numa_node; the bytes freed, capped per cache at what it
+    /// held above its floor.  A chunk pinned by a reader or still loading is never taken.
+    std::function<std::size_t(
+      cucascade::io::cache::reclaim_mode mode, std::size_t bytes, int numa_node)>
+      reclaim;
+
+    [[nodiscard]] explicit operator bool() const noexcept { return releasable && reclaim; }
+  };
+
+  /// Bind (or, with an empty value, unbind) the routed caches.  Same rule as @ref set_fs_cache:
+  /// before start() or while paused, and the owner unbinds before it goes away.
+  void set_routed_fs_caches(routed_fs_caches caches);
+
   /**
    * @brief Get the memory space this executor is responsible for.
    */
@@ -274,6 +294,13 @@ class downgrade_executor {
   /// Non-owning; the runtime or test fixture must outlive this executor.
   sirius::exec::query_lifecycle_registry& _query_lifecycle;
   cucascade::io::cache::fs_cache* _fs_cache{nullptr};
+  routed_fs_caches _routed_fs_caches;
+
+  /// Whether any pinned cache is bound that a HOST pass could ask.
+  [[nodiscard]] bool has_fs_cache_source() const noexcept
+  {
+    return _fs_cache != nullptr || static_cast<bool>(_routed_fs_caches);
+  }
 };
 
 }  // namespace parallel

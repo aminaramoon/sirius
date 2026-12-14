@@ -520,7 +520,8 @@ The `sirius.executor.scan_manager` block configures the scan-metadata thread poo
 | `cufile_bulk_read` | enum: `on`, `off` | `on` | Parquet read route of cuFile scans. `on` (`auto` is accepted as a spelling of it): one vectored device request per file per split (the bulk route REST scans take), which lets the cuFile lanes coalesce neighbouring column chunks; `off`: cuDF's general reader, one request per contiguous run of chunks. See [Coalescing and Sirius's scan](#scan_managercufile--local-cufile-reads-iocufileconfighpp). No effect on other backends. |
 | `max_readahead_scans` | int | — (unset) | Scans the readahead may keep in flight, and the switch that runs it at all. See below. |
 | `max_readahead_bytes` | bytes | — (unset) | Pinned cache memory one query's readahead may hold. Unset derives a bound from the scan budget. See below. |
-| `readahead_strategy` | enum: `eager`, `opportunistic` | — (unset) | When the readahead issues. Unset takes the serving backend's own preference: `eager` for object-store (REST) reads, `opportunistic` for local (uring) ones. Values are lowercase. |
+| `readahead_strategy` | enum: `eager`, `opportunistic` | — (unset) | When the readahead issues. Unset takes the serving backend's own preference: `eager` for object-store (REST) reads, `opportunistic` for local (uring) ones. Values are lowercase. Deprecated with `io_execution: leased`; see below. |
+| `io_execution` | enum: `managed`, `leased` | `managed` | Which path scan reads take. `managed` is the path described in the rest of this section. `leased` admits each read through the [I/O execution manager](scan.md#io-execution-manager); it is settled per query and per backend, and a backend with no leased read path keeps the managed one. Values are lowercase. See below. |
 
 Caching itself is configured in the [`cache`](#scan_managercache--read-path-caching-iocacheconfighpp)
 sub-config below. cuFile cannot use `fs_cache` for scan readahead.
@@ -582,6 +583,49 @@ When the readahead ends up `opportunistic` (either way), an *unset* `max_readahe
 against the pipeline pool's width rather than the backend's depth — one prefetch per non-scan
 deployment is only useful while a pipeline thread could still pick up another scan. An explicit
 `max_readahead_scans` wins over that substitution.
+
+`io_execution: leased` opts scans into the [I/O execution manager](scan.md#io-execution-manager).
+The choice is made per query and per backend when the query's endpoints are warmed, and it
+holds for the query's life: a backend whose I/O context offers no leased read path stays on
+the managed path, and one warning names the backends concerned. Setting it back to `managed`
+restores the previous behaviour in full. Under `leased`:
+
+- Scans read through leases on every backend whose I/O context hands out execution
+  contexts, whichever reader materializes the split: the Parquet bulk route as one vectored
+  read per file, cuDF's general Parquet reader and the native decoder through a route bound
+  to each of the split's datasources, which gathers the reads a reader issues one call at a
+  time into demand reads of the query. Object store (`s3://`): each REST reactor is a
+  transport and a connection is one unit. Local io_uring: each reactor's dedicated leased
+  ring, a ring operation is one unit. cuFile: each GPU's lanes read straight into slots of
+  that GPU's arena, which back the query's windows for that GPU; a file opened without a
+  cuFile handle, and a read into host memory, go through the context's host ring into a
+  pinned window and are copied, and a cuFile context whose lanes cannot be leased keeps the
+  managed path as a whole.
+- Footer bytes missing from the metadata store are read on protected metadata capacity:
+  such a read waits only for other metadata, never for scan traffic, and its buffer is
+  accounted against a metadata budget until the footer is parsed. A footer the object-store
+  open already fetched with the size is served from there and admits nothing.
+- `cache.eviction: lru` keeps every read on the managed path, with one warning: a leased read
+  neither consults nor fills the pinned cache, which under `lru` is what serves reuse across
+  queries. Use `cache.eviction: idle` or `cache.mode: none` for leased reads.
+- A backend a query leased is left out of the pinned-cache read-ahead for that query. Under
+  `cache.eviction: idle` it reads ahead on the leased path instead, into look-ahead windows
+  of the query's own: `max_readahead_scans` caps how many (unset, the pipeline width),
+  `max_readahead_bytes` the pinned memory they may hold, and one is always asked for. They
+  are optional: backed at admission when there is room and given up first under pressure.
+  Under `cache.mode: none` or `os` there is nothing of the query's to stage into, so a
+  leased backend runs without read-ahead; so does a cuFile context, whose slots are its
+  demand windows.
+- While queries lease a driver, its units are kept for their leases except one that stays
+  within reach of managed traffic, and one is set aside for metadata. Both go back when the
+  last such query ends.
+- `readahead_strategy` is deprecated: read-ahead on the leased path issues when a split is
+  published or capacity returns, so there is no strategy to choose. A configured value still
+  parses, logs a deprecation warning at startup, and keeps applying to backends that stay
+  managed. `max_readahead_scans: 0` still turns read-ahead off.
+- Each DISK space's I/O context is resolved and started at startup instead of at the first
+  spill. Spill and restore keep their own calls and the DISK space's private staging; they
+  share no queue with leased scan reads.
 
 A query's local policy is selected from the serving backend publishing the widest budget.
 A runtime budget additionally accounts for every backend touched by each split across all

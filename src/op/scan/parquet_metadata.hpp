@@ -32,6 +32,10 @@
 #include <utility>
 #include <vector>
 
+namespace sirius::io {
+class leased_reads;
+}  // namespace sirius::io
+
 namespace sirius::op::scan {
 
 /// Parquet-flavored @c io_object_metadata stored in the ioctx metadata
@@ -96,13 +100,18 @@ struct parquet_metadata_resolution {
 
 // The three footer producers must publish the same complete evidence. Cache hits
 // return the very same record, including the original serialized schema.
+//
+// With @p leased covering @p source -- a scan of an admitted query on the leased path -- the
+// footer bytes of a miss are read through it, on protected metadata capacity; otherwise they are
+// an ordinary host read of the datasource.
 parquet_metadata_resolution resolve_parquet_metadata_with_identity(
   cucascade::io::datasource& source,
   scan_contract_id contract,
   std::string const& identity,
   cudf::io::parquet_reader_options const& options,
-  bool* cache_hit      = nullptr,
-  std::stop_token stop = {});
+  bool* cache_hit                  = nullptr,
+  std::stop_token stop             = {},
+  sirius::io::leased_reads* leased = nullptr);
 
 std::shared_ptr<parquet_metadata> resolve_parquet_metadata(
   cucascade::io::datasource& source,

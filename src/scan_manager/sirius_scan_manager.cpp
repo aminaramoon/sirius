@@ -41,6 +41,7 @@
 #include "planner/late_mat_plan_pass.hpp"
 #include "planner/query.hpp"
 #include "scan_manager/late_mat_resolver.hpp"
+#include "scan_manager/leased_scan_io.hpp"
 #include "scan_manager/preparation_ledger.hpp"
 #include "scan_manager/round_robin_strategy.hpp"
 #include "sirius_config.hpp"
@@ -90,6 +91,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -1465,6 +1467,27 @@ sirius_scan_manager::sirius_scan_manager(
   if (!_topology_index) {
     throw std::invalid_argument("[sirius_scan_manager] topology_index must be non-null");
   }
+  // The I/O execution manager is part of the runtime, not of the read-ahead:
+  // it exists with read-ahead off and with no pinned cache.  Its HOST arenas
+  // are bound now, before any query can create the pressure that would make a
+  // window unbackable; surplus is asked back from every pinned cache that
+  // draws on a node, the default-local one and the path-routed ones alike.
+  _io_exec = std::make_unique<io_exec_runtime>(_config.io_execution);
+  _io_exec->bind_host_arenas(_reservation_manager, [this](int numa_node, std::size_t bytes) {
+    std::size_t freed = 0;
+    if (_io_ctx && _io_ctx->cache() != nullptr) {
+      auto const releasable = _io_ctx->cache()->releasable_bytes(numa_node);
+      if (releasable != 0) {
+        freed += _io_ctx->cache()->reclaim(
+          cucascade::io::cache::reclaim_mode::idle, std::min(bytes, releasable), numa_node);
+      }
+    }
+    if (freed < bytes) {
+      freed += reclaim_routed_fs_caches(
+        cucascade::io::cache::reclaim_mode::idle, bytes - freed, numa_node);
+    }
+    return freed;
+  });
 
   for (size_t domain = 0; domain < _metadata_placement.cpus.size(); ++domain) {
     std::string cpus;
@@ -1574,6 +1597,9 @@ sirius_scan_manager::~sirius_scan_manager()
   // metadata-scan / sequencer task can still be reaching into the
   // cache via _io_ctx when we tear it down below.
   stop();
+  // No query is left: close admission, so nothing can be granted against
+  // execution contexts and arenas that are about to go away.
+  if (_io_exec) { _io_exec->shutdown(); }
   // Tear down the cache (which owns its buffer_pool).  shutdown_cache drains
   // in-flight IO before the pool is destroyed, so callbacks release their
   // chunks safely.
@@ -1723,8 +1749,17 @@ void sirius_scan_manager::prepare_for_query(
   // budget and strategy to unrelated work. A query may genuinely mix local
   // and object-store scans, so inspect every advertised path and deduplicate
   // the shared contexts.
+  //
+  // The same walk warms every distinct endpoint the query reads from, before
+  // any of its metadata I/O (LIST, HEAD, footer reads) needs a connection
+  // there.  One warm-up per (context, endpoint): a table spread over several
+  // buckets, or a query that mixes local and object-store scans, gets each of
+  // its endpoints opened, not only the first path of each operator.  A no-op
+  // for local backends, which have nothing to connect.
   std::vector<std::shared_ptr<cucascade::io::ioctx>> query_io_ctxs;
   std::unordered_set<cucascade::io::ioctx const*> seen_query_io_ctxs;
+  std::vector<query_endpoint> io_endpoints;
+  std::set<std::pair<cucascade::io::ioctx const*, std::string>> warmed_endpoints;
   auto planned_io_ctxs = std::make_shared<planned_s3_io_ctxs>();
   for (auto const& scan_op : query.get_scan_operators()) {
     if (scan_op->type != ::sirius::op::SiriusPhysicalOperatorType::GPU_SCAN) { continue; }
@@ -1732,8 +1767,85 @@ void sirius_scan_manager::prepare_for_query(
     auto const& info = op.get_ingestible().table_info();
     for (auto const& path : info.file_paths()) {
       auto io_ctx = ioctx_for_scan(info, path, *planned_io_ctxs);
-      if (io_ctx && seen_query_io_ctxs.insert(io_ctx.get()).second) {
+      if (!io_ctx) { continue; }
+      auto endpoint = io_exec_runtime::endpoint_of(path);
+      if (warmed_endpoints.emplace(io_ctx.get(), endpoint).second) {
+        io_ctx->warmup(path);
+        io_endpoints.push_back(_io_exec->endpoint_for(io_ctx, endpoint));
+      }
+      if (seen_query_io_ctxs.insert(io_ctx.get()).second) {
         query_io_ctxs.push_back(std::move(io_ctx));
+      }
+    }
+  }
+
+  // Admit the query with the I/O execution manager where its backends offer a
+  // leased read path: its minimum windows are backed with real blocks here,
+  // before its scans can create the pressure that would refuse them.  Null
+  // keeps every read of the query on the managed path.
+  {
+    std::vector<io_exec::gpu_demand> gpus;
+    gpus.reserve(state->active_gpu_ids.size());
+    auto const width = std::max<std::size_t>(_config.pipeline_width, 1);
+    auto const per_gpu =
+      std::max<std::size_t>((width + state->active_gpu_ids.size() - 1) /
+                              std::max<std::size_t>(state->active_gpu_ids.size(), 1),
+                            1);
+    for (int gpu : state->active_gpu_ids) {
+      gpus.push_back(
+        {.gpu = gpu, .numa_node = _topology_index->numa_node_of(gpu), .workers = per_gpu});
+    }
+    // `cache.eviction: idle` is the prefetch policy (what is staged is dropped
+    // once its scan is done), `lru` keeps it for reuse; reuse across queries
+    // stays with the pinned cache either way.
+    auto policy = io_exec::cache_policy::none;
+    switch (_config.cache.mode) {
+      case cucascade::io::cache::cache_mode::none: break;
+      case cucascade::io::cache::cache_mode::os: policy = io_exec::cache_policy::os; break;
+      case cucascade::io::cache::cache_mode::cucs:
+        policy = _config.cache.dispose_on_idle ? io_exec::cache_policy::prefetch
+                                               : io_exec::cache_policy::lru;
+        break;
+    }
+    // An explicit `max_readahead_scans: 0` turns read-ahead off; so does having
+    // no cache to read ahead into.
+    bool const speculation =
+      _config.cache.enabled() && _config.max_readahead_scans.value_or(1) != 0;
+    // On the leased path read-ahead stages into windows of the query's own,
+    // beyond the guaranteed ones.  The existing knobs keep their meaning:
+    // `max_readahead_scans` caps how many splits may be staged ahead (unset,
+    // as many as the executor can be reading at once), `max_readahead_bytes`
+    // the memory that may hold, and one window is always asked for.  The
+    // windows are optional -- backed when there is room, given up first under
+    // pressure -- so this is a request, not a reservation the query can lean on.
+    std::size_t lookahead_windows = 0;
+    if (speculation && policy == io_exec::cache_policy::prefetch) {
+      std::set<int> arenas;
+      for (auto const& gpu : gpus) {
+        arenas.insert(gpu.numa_node);
+      }
+      auto const n_arenas = std::max<std::size_t>(arenas.size(), 1);
+      auto const depth    = _config.max_readahead_scans.value_or(width);
+      lookahead_windows   = std::max<std::size_t>((depth + n_arenas - 1) / n_arenas, 1);
+      if (_config.max_readahead_bytes.has_value()) {
+        auto const window = std::max<std::size_t>(_io_exec->manager().config().window_bytes, 1);
+        lookahead_windows = std::clamp<std::size_t>(
+          *_config.max_readahead_bytes / (n_arenas * window), 1, lookahead_windows);
+      }
+    }
+    state->io = _io_exec->open_query(
+      sirius::value_of(query_id), gpus, io_endpoints, policy, speculation, lookahead_windows);
+    if (state->io) {
+      state->leased_reads =
+        std::make_shared<leased_scan_io>(state->io,
+                                         _io_exec->copy_engine(),
+                                         _io_exec->manager(),
+                                         lookahead_windows != 0 ? _io_exec->readahead() : nullptr);
+      // Read-ahead serves the scans in the order the query runs them.
+      std::uint64_t order = 0;
+      for (auto const& scan_op : query.get_scan_operators()) {
+        if (scan_op->type != ::sirius::op::SiriusPhysicalOperatorType::GPU_SCAN) { continue; }
+        state->leased_reads->add_operator(scan_op->get_operator_id(), order++);
       }
     }
   }
@@ -1773,6 +1885,10 @@ void sirius_scan_manager::prepare_for_query(
           (_config.cache.use_fs_cache() && io_ctx->cache() == nullptr)) {
         continue;
       }
+      // A backend this query leased reads straight into the query's own
+      // windows: nothing would consume what the pinned cache prefetched for
+      // it, and the same bytes would be fetched twice.
+      if (state->io && state->io->leases(*io_ctx)) { continue; }
       backend_policies.push_back({.budget   = io_ctx->n_max_concurrent_scans(),
                                   .strategy = backend_prefetch_strategy(io_ctx->type())});
     }
@@ -1805,18 +1921,10 @@ void sirius_scan_manager::prepare_for_query(
     // order vector), which would have let a repeated operator register its coalescer slot
     // twice and clobber itself.
     if (std::ranges::any_of(state->scans, [op](auto const& s) { return s.op == op; })) { continue; }
-    // Open the backend's connections before this operator's reads need them.
-    // One path per operator, not per file: the backend warms per endpoint and
-    // rate-limits itself, so the extra paths would only re-ask the same
-    // question. A no-op for local backends, which have nothing to connect.
+    // The backend's connections were opened above, once per distinct endpoint.
     auto const* info = &op->get_ingestible().table_info();
-    if (auto const paths = info->file_paths(); !paths.empty()) {
-      if (auto io_ctx = ioctx_for_scan(*info, paths.front(), *planned_io_ctxs)) {
-        io_ctx->warmup(paths.front());
-      }
-    }
     state->metadata_processor->register_pipeline(
-      op, round_robin, state->readahead, _config.defers_prefetch_staging());
+      op, round_robin, state->readahead, _config.defers_prefetch_staging(), state->leased_reads);
     // On a pinned-cache hit the coalescer serves this operator from a cached
     // batch_provider (process_cached_entries); skip the disk-reading
     // split_provider entirely so no read is issued for the cached scan. The
@@ -2235,6 +2343,8 @@ void sirius_scan_manager::prepare_for_query(
     }
     scan->set_query_validation(query_token, std::move(expected_key));
     scan->get_ingestible().set_execution_completion(completion);
+    // Null on the managed path, which also clears what an earlier attempt left.
+    scan->get_ingestible().set_leased_reads(state->leased_reads);
   }
 
   // Publish only once the state is fully built: a prepare that threw above destroys `state`
@@ -2877,6 +2987,13 @@ void sirius_scan_manager::query_scan_manager_state::drain() noexcept
   // slots and in-flight splits may still own shared_ptr copies.
   if (readahead) { readahead->stop(); }
   readahead.reset();
+  // The scans are over: reads still waiting for admission are woken
+  // cancelled, admission closes and idle windows go back now; a window a copy
+  // still reads returns when that copy retires.
+  if (leased_reads) { leased_reads->cancel(); }
+  leased_reads.reset();
+  if (io) { io->close(); }
+  io.reset();
   if (ledger) ledger->close();
   for (auto const& entry : scans)
     entry.op->get_ingestible().stop_preparation();
@@ -3105,6 +3222,48 @@ bool sirius_scan_manager::holds_any_checkpoint_key() const noexcept
 }
 
 void sirius_scan_manager::start() {}
+
+std::vector<std::shared_ptr<cucascade::io::ioctx>> sirius_scan_manager::routed_cache_owners() const
+{
+  std::vector<std::shared_ptr<cucascade::io::ioctx>> owners;
+  std::unordered_set<cucascade::io::cache::fs_cache const*> seen;
+  if (_io_ctx && _io_ctx->cache() != nullptr) { seen.insert(_io_ctx->cache()); }
+  std::lock_guard lock(_routed_io_ctxs_mtx);
+  for (auto const& [key, io_ctx] : _routed_io_ctxs) {
+    if (io_ctx && io_ctx->cache() != nullptr && seen.insert(io_ctx->cache()).second) {
+      owners.push_back(io_ctx);
+    }
+  }
+  return owners;
+}
+
+std::size_t sirius_scan_manager::routed_fs_cache_releasable(int numa_node) const
+{
+  std::size_t releasable = 0;
+  for (auto const& io_ctx : routed_cache_owners()) {
+    releasable += io_ctx->cache()->releasable_bytes(numa_node);
+  }
+  return releasable;
+}
+
+std::size_t sirius_scan_manager::reclaim_routed_fs_caches(cucascade::io::cache::reclaim_mode mode,
+                                                          std::size_t bytes,
+                                                          int numa_node)
+{
+  std::size_t freed = 0;
+  // The contexts are held for the duration of the pass, so a context retired
+  // meanwhile keeps its cache alive until this returns.
+  for (auto const& io_ctx : routed_cache_owners()) {
+    if (freed >= bytes) { break; }
+    auto* cache           = io_ctx->cache();
+    auto const releasable = cache->releasable_bytes(numa_node);
+    if (releasable == 0) { continue; }
+    // The cap keeps each cache at its own prefetching floor.
+    freed +=
+      std::min(cache->reclaim(mode, std::min(bytes - freed, releasable), numa_node), releasable);
+  }
+  return freed;
+}
 
 void sirius_scan_manager::stop()
 {

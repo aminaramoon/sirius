@@ -548,6 +548,15 @@ try {
   if (auto const* strategy = sm.readahead_strategy.get_if()) {
     sm_cfg.readahead_strategy = *strategy;
   }
+  sm_cfg.io_execution = sm.io_execution.get();
+  if (sm_cfg.io_execution == io_exec::execution_path::leased && sm_cfg.readahead_strategy) {
+    // Both spellings still parse.  On the leased path read-ahead issues when a
+    // split is published or capacity returns, so there is no strategy to pick.
+    SIRIUS_LOG_WARN(
+      "scan_manager.readahead_strategy is deprecated with scan_manager.io_execution: leased: "
+      "read-ahead there is driven by split publication and capacity notifications. The value "
+      "still applies to backends that stay on the managed path.");
+  }
   named.scan_manager          = sm.num_threads.user_defined();
   sm_cfg.num_threads_explicit = named.scan_manager;
   named.uring                 = sm.uring_n_reactors.user_defined();

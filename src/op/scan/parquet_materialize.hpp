@@ -41,6 +41,10 @@
 #include <span>
 #include <vector>
 
+namespace sirius::io {
+class leased_reads;
+}  // namespace sirius::io
+
 namespace sirius::op::scan {
 
 /// One file's contribution to a split: where to read it from, its parsed
@@ -110,12 +114,17 @@ class column_chunk_range_cache {
 ///                the same order.  Only read on the bulk route; any source whose
 ///                entry is missing or empty has its ranges derived from the
 ///                metadata.  Pass an empty span to derive them all.
+/// @param leased  the query's reads admitted through the I/O execution manager
+///                (@c scan_info::leased_reads), or null.  On the bulk route a
+///                source it covers is read through it instead of through its
+///                datasource; the general route does not use it.
 [[nodiscard]] std::unique_ptr<cudf::table> materialize_parquet(
   std::span<parquet_source const> sources,
   cudf::io::parquet_reader_options const& options,
   std::span<std::vector<cudf::io::text::byte_range_info> const> ranges,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  rmm::device_async_resource_ref mr,
+  std::shared_ptr<sirius::io::leased_reads> const& leased = nullptr);
 
 /// Whether @c materialize_parquet would take the bulk route for @p sources and
 /// @p options.  Exposed so a caller can decide *before* paying to build the

@@ -17,6 +17,7 @@
 #include "op/scan/table_scan/parquet_physical_profile.hpp"
 
 #include "cudf/parquet_metadata_compat.hpp"
+#include "io/leased_reads.hpp"
 #include "io/parquet_helpers.hpp"
 #include "op/scan/parquet_metadata.hpp"
 
@@ -27,6 +28,7 @@
 #include <duckdb/common/case_insensitive_map.hpp>
 
 #include <algorithm>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <map>
@@ -168,13 +170,45 @@ parquet_encryption_evidence inspect_parquet_encryption(std::span<uint8_t const> 
     return {};
   }
 }
+namespace {
+/// The footer reads of one resolution, taken on the query's protected metadata capacity: the
+/// footer itself, the trailer cuDF checks first, and the trailer probe after a failed parse.
+class protected_footer_source final : public cudf::io::datasource {
+ public:
+  protected_footer_source(cucascade::io::datasource& inner,
+                          sirius::io::leased_reads& leased,
+                          std::stop_token stop)
+    : _inner(inner), _leased(leased), _stop(std::move(stop))
+  {
+  }
+  [[nodiscard]] std::unique_ptr<buffer> host_read(size_t offset, size_t size) override
+  {
+    return _leased.metadata_read(_inner, offset, size, _stop);
+  }
+  size_t host_read(size_t offset, size_t size, uint8_t* dst) override
+  {
+    auto const bytes = host_read(offset, size);
+    if (!bytes || bytes->size() == 0) { return 0; }
+    std::memcpy(dst, bytes->data(), bytes->size());
+    return bytes->size();
+  }
+  [[nodiscard]] size_t size() const override { return _inner.size(); }
+
+ private:
+  cucascade::io::datasource& _inner;
+  sirius::io::leased_reads& _leased;
+  std::stop_token _stop;
+};
+}  // namespace
+
 parquet_metadata_resolution resolve_parquet_metadata_with_identity(
   cucascade::io::datasource& source,
   scan_contract_id contract,
   std::string const& identity,
   cudf::io::parquet_reader_options const& options,
   bool* cache_hit,
-  std::stop_token stop)
+  std::stop_token stop,
+  sirius::io::leased_reads* leased)
 {
   auto const observed_identity = source.get_io_object().identity_cache_key();
   // Profile all schema-affecting reader options. Custom nested column schemas
@@ -229,8 +263,15 @@ parquet_metadata_resolution resolve_parquet_metadata_with_identity(
       append(id);
   }
   if (cache_hit) *cache_hit = false;
-  auto build = [&]() -> std::shared_ptr<cucascade::io::io_object_metadata> {
-    auto footer = fetch_plaintext_parquet_footer(source, contract, identity);
+  bool const protect = leased != nullptr && leased->covers(source);
+  auto build         = [&]() -> std::shared_ptr<cucascade::io::io_object_metadata> {
+    std::unique_ptr<cudf::io::datasource::buffer> footer;
+    if (protect) {
+      protected_footer_source through(source, *leased, stop);
+      footer = fetch_plaintext_parquet_footer(through, contract, identity);
+    } else {
+      footer = fetch_plaintext_parquet_footer(source, contract, identity);
+    }
     crypto_reader probe({footer->data(), footer->size()});
     auto encryption = probe.read();
     if (!encryption.complete || probe.original_schema().empty()) {

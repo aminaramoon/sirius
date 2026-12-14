@@ -244,6 +244,15 @@ void downgrade_executor::set_fs_cache(cucascade::io::cache::fs_cache* cache)
   _fs_cache = cache;
 }
 
+void downgrade_executor::set_routed_fs_caches(routed_fs_caches caches)
+{
+  std::lock_guard lock(_lifecycle_mutex);
+  if (_running.load() && !_paused.load()) {
+    throw std::logic_error("routed fs_caches must be rebound before start() or while paused");
+  }
+  _routed_fs_caches = std::move(caches);
+}
+
 void downgrade_executor::processing_loop()
 {
   while (_running.load()) {
@@ -356,10 +365,10 @@ void downgrade_executor::processing_loop()
       // Only the fs_cache passes can relieve that space.
       bool const can_convert = !target_spaces.empty();
 
-      // === TIER 0: default-local fs_cache (HOST only, idle chunks first) ===
+      // === TIER 0: pinned caches, default-local and routed (HOST only, idle chunks first) ===
       // Return unused staging buffers before spilling repository data. Credit both the
       // completed and planned totals so byte-target requests do not over-dispatch batches.
-      if (_space_id.tier == cucascade::memory::Tier::HOST && _fs_cache &&
+      if (_space_id.tier == cucascade::memory::Tier::HOST && has_fs_cache_source() &&
           !predicate_satisfied(req.get()) && !target_completed()) {
         auto const target =
           req->target_bytes.has_value()
@@ -610,11 +619,14 @@ void downgrade_executor::processing_loop()
     _pool->wait_all();
     failed_pipeline_candidates.clear();
 
-    // === TIER 3: default-local fs_cache (HOST only, forced final pass) ===
+    // === TIER 3: pinned caches, default-local and routed (HOST only, forced final pass) ===
     // Only a known, still-unmet byte target justifies dropping subscribed cache warmth.
     // All workers have settled, so the deficit reflects actual rather than planned releases.
-    if (!dispatch_error && _space_id.tier == cucascade::memory::Tier::HOST && _fs_cache &&
-        req->target_bytes.has_value() && !predicate_satisfied(req.get()) && !target_completed()) {
+    // A chunk a reader pins (a DMA source) or that is still loading is never taken, forced or
+    // not; an I/O window is not a cache chunk at all, so no pass here can reach one.
+    if (!dispatch_error && _space_id.tier == cucascade::memory::Tier::HOST &&
+        has_fs_cache_source() && req->target_bytes.has_value() && !predicate_satisfied(req.get()) &&
+        !target_completed()) {
       try {
         auto const remaining =
           *req->target_bytes - req->bytes_freed.load(std::memory_order_relaxed);
@@ -744,15 +756,25 @@ void downgrade_executor::maybe_fail_stream_acquisition(stream_acquisition_site s
 std::size_t downgrade_executor::reclaim_fs_cache(cucascade::io::cache::reclaim_mode mode,
                                                  std::size_t deficit)
 {
-  auto const numa       = _space_id.device_id;
-  auto const releasable = _fs_cache->releasable_bytes(numa);
-  if (releasable == 0) { return 0; }
-  auto const freed = _fs_cache->reclaim(mode, std::min(deficit, releasable), numa);
-  // The cap keeps this pass from taking the cache below its prefetching floor. Every chunk the
-  // cache frees is credited back to this HOST space, so the bytes freed are the relief; the
-  // credit stays bounded by the snapshot, which is not coordinated with the cache's evictor. If
-  // that returns the overflow first, this sweep dips into the floor by up to the same amount.
-  return std::min(freed, releasable);
+  auto const numa   = _space_id.device_id;
+  std::size_t total = 0;
+  if (_fs_cache != nullptr) {
+    if (auto const releasable = _fs_cache->releasable_bytes(numa); releasable != 0) {
+      auto const freed = _fs_cache->reclaim(mode, std::min(deficit, releasable), numa);
+      // The cap keeps this pass from taking the cache below its prefetching floor. Every chunk
+      // the cache frees is credited back to this HOST space, so the bytes freed are the relief;
+      // the credit stays bounded by the snapshot, which is not coordinated with the cache's
+      // evictor. If that returns the overflow first, this sweep dips into the floor by up to
+      // the same amount.
+      total += std::min(freed, releasable);
+    }
+  }
+  // The routed caches draw on the same space, so what is still missing is asked of them, on
+  // the same terms: each capped at what it holds above its own floor.
+  if (total < deficit && _routed_fs_caches) {
+    total += _routed_fs_caches.reclaim(mode, deficit - total, numa);
+  }
+  return total;
 }
 
 bool downgrade_executor::has_disk_tier() const
@@ -770,7 +792,8 @@ bool downgrade_executor::has_viable_downgrade_target() const
   // HOST cache reclaim needs no DISK target, but pressure leaves the cache its prefetching
   // floor. Only what it holds above that on this executor's NUMA space counts.
   if (_space_id.tier == Tier::HOST) {
-    return _fs_cache && _fs_cache->releasable_bytes(_space_id.device_id) != 0;
+    if (_fs_cache && _fs_cache->releasable_bytes(_space_id.device_id) != 0) { return true; }
+    return _routed_fs_caches && _routed_fs_caches.releasable(_space_id.device_id) != 0;
   }
 
   // Without a disk tier, only a GPU source has a lower tier to downgrade to (HOST).

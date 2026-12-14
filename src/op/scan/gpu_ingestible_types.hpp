@@ -42,6 +42,10 @@
 
 #pragma once
 
+namespace sirius::io {
+class leased_reads;
+}  // namespace sirius::io
+
 namespace sirius::op::scan {
 class scan_info;
 class sirius_gpu_scan_operator;
@@ -173,6 +177,18 @@ class scan_info : public std::enable_shared_from_this<scan_info> {
   virtual ~scan_info() = default;
 
   [[nodiscard]] std::span<const fadvise_entry> fadvise_hints() const { return _hints; }
+
+  /// The query's reads admitted through the I/O execution manager, stamped
+  /// when the scan manager constructs the split for publication; null on the
+  /// managed path.  A read route asks it before it calls a datasource.
+  [[nodiscard]] std::shared_ptr<sirius::io::leased_reads> const& leased_reads() const noexcept
+  {
+    return _leased_reads;
+  }
+  void set_leased_reads(std::shared_ptr<sirius::io::leased_reads> leased) noexcept
+  {
+    _leased_reads = std::move(leased);
+  }
 
   [[nodiscard]] std::span<const std::shared_ptr<cucascade::io::datasource>> datasources() const
   {
@@ -452,6 +468,7 @@ class scan_info : public std::enable_shared_from_this<scan_info> {
 
   std::vector<fadvise_entry> _hints;
   std::vector<std::shared_ptr<cucascade::io::datasource>> _datasources;
+  std::shared_ptr<sirius::io::leased_reads> _leased_reads;
   std::atomic<cucascade::io::cache::scan_stage> _scan_stage{cucascade::io::cache::scan_stage::none};
   std::optional<int> _prefetch_device;
 

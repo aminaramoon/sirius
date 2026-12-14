@@ -18,6 +18,7 @@
 
 #include "cuda/device_health.hpp"
 #include "io/bulk_read.hpp"
+#include "io/leased_reads.hpp"
 #include "transparent/replay_admission.hpp"
 
 #include <cudf/io/datasource.hpp>
@@ -159,7 +160,8 @@ pending_fetch begin_fetch(parquet_source const& src,
                           cudf::io::parquet_reader_options const& options,
                           std::span<cudf::io::text::byte_range_info const> ranges,
                           ::cuda::stream_ref stream,
-                          rmm::device_async_resource_ref mr)
+                          rmm::device_async_resource_ref mr,
+                          std::shared_ptr<sirius::io::leased_reads> const& leased)
 {
   // Derive the ranges when the caller did not already have them.  A caller that
   // fadvised this split does, and passing them avoids re-walking the footer.
@@ -190,7 +192,11 @@ pending_fetch begin_fetch(parquet_source const& src,
                            static_cast<std::uint8_t*>(out.chunks.buffers[i].data()));
   }
 
-  out.read = src.datasource->device_read_ranges_async(out.reads, stream);
+  // A query admitted through the I/O execution manager reads a covered source
+  // on its own grant: same request, same contract, another path to the bytes.
+  out.read = leased && leased->covers(*src.datasource)
+               ? leased->device_read_ranges_async(src.datasource, out.reads, stream)
+               : src.datasource->device_read_ranges_async(out.reads, stream);
   return out;
 }
 
@@ -272,14 +278,16 @@ std::unique_ptr<cudf::table> materialize_bulk(
   cudf::io::parquet_reader_options const& options,
   std::span<std::vector<cudf::io::text::byte_range_info> const> ranges,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  rmm::device_async_resource_ref mr,
+  std::shared_ptr<sirius::io::leased_reads> const& leased)
 {
   drain_stream_for_cufile(sources, stream);
 
   if (sources.size() == 1) {
     // Single file: the single-source reader, whose chunk data is flat.
-    auto const& src   = sources.front();
-    auto const chunks = finish_fetch(begin_fetch(src, options, ranges_for(ranges, 0), stream, mr));
+    auto const& src = sources.front();
+    auto const chunks =
+      finish_fetch(begin_fetch(src, options, ranges_for(ranges, 0), stream, mr, leased));
 
     hybrid_scan_reader reader(*src.metadata, options);
     auto result =
@@ -324,7 +332,8 @@ std::unique_ptr<cudf::table> materialize_bulk(
     if (!failures.any()) {
       try {
         for (auto j = fetches.size(); j < sources.size() && j - i < max_pending_fetches; ++j) {
-          fetches.push_back(begin_fetch(sources[j], options, ranges_for(ranges, j), stream, mr));
+          fetches.push_back(
+            begin_fetch(sources[j], options, ranges_for(ranges, j), stream, mr, leased));
         }
       } catch (...) {
         failures.note(fetches.size(), std::current_exception());
@@ -418,11 +427,12 @@ std::unique_ptr<cudf::table> materialize_parquet(
   cudf::io::parquet_reader_options const& options,
   std::span<std::vector<cudf::io::text::byte_range_info> const> ranges,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  rmm::device_async_resource_ref mr,
+  std::shared_ptr<sirius::io::leased_reads> const& leased)
 {
   if (sources.empty()) { return nullptr; }
   if (prefers_bulk_materialize(sources, options)) {
-    return materialize_bulk(sources, options, ranges, stream, mr);
+    return materialize_bulk(sources, options, ranges, stream, mr, leased);
   }
   return materialize_general(sources, options, stream, mr);
 }

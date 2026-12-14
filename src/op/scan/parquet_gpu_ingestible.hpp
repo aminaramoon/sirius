@@ -33,6 +33,10 @@ class parquet_gpu_ingestible : public gpu_ingestible {
     gpu_ingestible::set_execution_completion(c);
     _core.set_execution_completion(std::move(c));
   }
+  void set_leased_reads(std::shared_ptr<sirius::io::leased_reads> leased) override
+  {
+    _core.set_leased_reads(std::move(leased));
+  }
   std::unique_ptr<batch_coalescer> create_batch_coalescer() const override
   {
     return _core.create_batch_coalescer();

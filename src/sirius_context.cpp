@@ -1378,9 +1378,29 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
     executor->set_pipeline_task_queue(task_scheduler_->get_pipeline_task_queue());
   }
 
-  // Only the default local ioctx cache participates in HOST downgrade reclaim. Routed remote
-  // caches are deliberately outside this binding's scope.
+  // HOST downgrade reclaim asks every pinned cache drawing on the executor's NUMA space: the
+  // default-local one and those of path-routed backends.
   rebind_fs_cache_on_host_executors();
+
+  // On the leased I/O path, resolve and start each DISK space's context now and settle its
+  // spill/restore capacity: adopting it lazily at the first spill would do so under exactly the
+  // pressure that can block its first allocation. The managed path keeps the lazy adoption.
+  if (config_.get_scan_manager_config().io_execution == sirius::io_exec::execution_path::leased) {
+    for (auto const* disk :
+         memory_manager_->get_memory_spaces_for_tier(cucascade::memory::Tier::DISK)) {
+      auto const label = "disk:" + std::to_string(disk->get_id().device_id);
+      try {
+        scan_manager_->io_exec().warm_disk_context(cucascade::resolve_disk_io_context(*disk),
+                                                   label);
+      } catch (std::exception const& e) {
+        SIRIUS_LOG_WARN(
+          "SiriusContext: DISK space {} has no I/O context yet ({}); it is adopted "
+          "at the first spill instead",
+          label,
+          e.what());
+      }
+    }
+  }
 
   // Start everything -- downgrade executors deferred until now
   for (auto& executor : downgrade_executors_) {
@@ -1703,9 +1723,36 @@ void SiriusContext::rebind_fs_cache_on_host_executors()
 {
   auto* io_ctx = scan_manager_ ? scan_manager_->io_ctx() : nullptr;
   auto* cache  = io_ctx ? io_ctx->cache() : nullptr;
+  // Routed contexts are created and retired while the executors run, so they are not bound one
+  // by one: the scan manager answers for the set alive at each pass and keeps it alive for that
+  // pass.  With no scan manager there is nothing to ask, and the binding is cleared.
+  sirius::parallel::downgrade_executor::routed_fs_caches routed;
+  if (auto* scan_manager = scan_manager_.get()) {
+    // Idle I/O windows count with the caches: they are pinned HOST blocks of the same space,
+    // and an idle one holds nothing a reader would miss. They go first: optional (look-ahead)
+    // windows on the idle pass, guaranteed ones above each query's minimum only on the forced
+    // pass. A window in use and each query's minimum are never taken.
+    auto const windows_of = [](int numa_node) {
+      return sirius::io_exec::storage_domain{sirius::io_exec::storage_kind::host_pinned, numa_node};
+    };
+    routed.releasable = [scan_manager, windows_of](int numa_node) {
+      return scan_manager->io_exec().manager().relievable_bytes(windows_of(numa_node)) +
+             scan_manager->routed_fs_cache_releasable(numa_node);
+    };
+    routed.reclaim = [scan_manager, windows_of](
+                       cucascade::io::cache::reclaim_mode mode, std::size_t bytes, int numa_node) {
+      auto freed = scan_manager->io_exec().manager().relieve_pressure(
+        windows_of(numa_node), bytes, mode == cucascade::io::cache::reclaim_mode::idle);
+      if (freed < bytes) {
+        freed += scan_manager->reclaim_routed_fs_caches(mode, bytes - freed, numa_node);
+      }
+      return freed;
+    };
+  }
   for (auto& executor : downgrade_executors_) {
     if (executor->get_space_id().tier == cucascade::memory::Tier::HOST) {
       executor->set_fs_cache(cache);
+      executor->set_routed_fs_caches(routed);
     }
   }
 }

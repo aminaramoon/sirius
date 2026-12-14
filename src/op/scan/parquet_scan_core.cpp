@@ -1384,7 +1384,8 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
       file_path,
       _plan->carrier_batch_index ? *_natural_reader_options : opts,
       &cache_hit,
-      stop);
+      stop,
+      _leased_reads.get());
     if (resolution.identity != opened_identity) {
       throw transparent::classified_execution_error(
         transparent::late_failure_cause::physical_input,
@@ -3072,7 +3073,7 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
         }
         ranges = left;
       }
-      table = materialize_parquet(read.sources, opts, ranges, stream, mr_ref);
+      table = materialize_parquet(read.sources, opts, ranges, stream, mr_ref, split.leased_reads());
     } else {
       std::vector<std::unique_ptr<cudf::io::datasource>> cudf_sources;
       std::vector<cudf::io::parquet::FileMetaData> metadatas;

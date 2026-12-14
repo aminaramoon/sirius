@@ -744,6 +744,31 @@ target_include_directories(
 target_link_libraries(sirius_parquet_session_test PRIVATE Catch2::Catch2WithMain
                                                           pthread)
 
+# I/O execution admission tests need neither a CUDA driver nor a DuckDB runtime:
+# the manager and its helpers are host-only, and the execution contract they are
+# adapted to is header-only.
+set(SIRIUS_IO_EXEC_HOST_SOURCES
+    src/io_exec/manager.cpp src/io_exec/contract_provider.cpp
+    src/io_exec/split_io.cpp src/io_exec/split_route.cpp
+    src/io_exec/readahead_scheduler.cpp src/io_exec/readahead_driver.cpp)
+set(SIRIUS_IO_EXEC_HOST_TESTS test/cpp/io_exec/test_io_exec_manager.cpp
+                              test/cpp/io_exec/test_io_exec_contract.cpp)
+add_executable(sirius_io_exec_host_test ${SIRIUS_IO_EXEC_HOST_SOURCES}
+                                        ${SIRIUS_IO_EXEC_HOST_TESTS})
+target_compile_features(sirius_io_exec_host_test PRIVATE cxx_std_20)
+set_target_properties(
+  sirius_io_exec_host_test
+  PROPERTIES CXX_SCAN_FOR_MODULES OFF RUNTIME_OUTPUT_DIRECTORY
+                                      "${CMAKE_CURRENT_BINARY_DIR}/test/cpp")
+target_include_directories(
+  sirius_io_exec_host_test
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/test/cpp
+          ${CMAKE_CURRENT_SOURCE_DIR}/cucascade/include)
+target_compile_options(sirius_io_exec_host_test
+                       PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+target_link_libraries(sirius_io_exec_host_test PRIVATE Catch2::Catch2WithMain
+                                                       pthread)
+
 # Compiles the embedded NVRTC device runtime with NVRTC and the generated
 # kernels' options. NVRTC needs no CUDA driver.
 set(_nvrtc_optional_fragment_names)

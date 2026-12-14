@@ -32,6 +32,7 @@
 #include "scan_manager/duckdb_mvcc_metadata.hpp"
 #include "scan_manager/host_pin_placement.hpp"
 #include "scan_manager/insert_delta_job.hpp"
+#include "scan_manager/io_exec_runtime.hpp"
 #include "scan_manager/load_balancing_scan_batch_coalescer.hpp"
 #include "scan_manager/memory_prefetcher.hpp"
 #include "scan_manager/metadata_placement.hpp"
@@ -108,6 +109,8 @@ struct physical_check_counters;
 }  // namespace sirius::op::scan
 
 namespace sirius::scan_manager {
+
+class leased_scan_io;
 class preparation_ledger;
 class load_balancing_scan_batch_coalescer;
 }  // namespace sirius::scan_manager
@@ -954,6 +957,21 @@ class sirius_scan_manager {
   ///        Holds the configured local @c uring_ioctx or @c cufile_ioctx.
   [[nodiscard]] cucascade::io::ioctx* io_ctx() const noexcept { return _io_ctx.get(); }
 
+  /// \brief The runtime-scoped I/O execution manager and its provider.  Always
+  ///        present, whether or not read-ahead runs or a pinned cache exists.
+  [[nodiscard]] io_exec_runtime& io_exec() noexcept { return *_io_exec; }
+
+  /// \brief Bytes the pinned caches of path-routed backends hold above their
+  ///        floor on HOST NUMA node @p numa_node.  The default-local cache
+  ///        (see @ref io_ctx) is not counted: its owner asks it directly.
+  [[nodiscard]] std::size_t routed_fs_cache_releasable(int numa_node) const;
+
+  /// \brief Ask the pinned caches of path-routed backends to return up to
+  ///        @p bytes on HOST NUMA node @p numa_node.  @return bytes freed.
+  std::size_t reclaim_routed_fs_caches(cucascade::io::cache::reclaim_mode mode,
+                                       std::size_t bytes,
+                                       int numa_node);
+
   /// \brief Shared ownership of the process-wide ioctx (see @ref io_ctx), for callers
   ///        that open datasources on it: every datasource co-owns its ioctx.
   [[nodiscard]] std::shared_ptr<cucascade::io::ioctx> shared_io_ctx() const noexcept
@@ -1125,6 +1143,12 @@ class sirius_scan_manager {
     //! Per-query readahead bookkeeping, seeded from this query's prefetching order and
     //! shared with every scan split this query emits.
     std::shared_ptr<readahead_scan_manager> readahead;
+    /// What the query reads through on the leased I/O path: its session with
+    /// the I/O execution manager (backed windows, its share of each leased
+    /// driver) and the driver each GPU's tasks take.  Null on the managed path.
+    std::shared_ptr<query_io> io;
+    /// The same, as the query's splits carry it to the read routes.
+    std::shared_ptr<leased_scan_io> leased_reads;
 
     //! Completion state and late-failure injection belong to this query's scans.
     std::shared_ptr<pipeline::completion_handler> completion;
@@ -1434,6 +1458,13 @@ class sirius_scan_manager {
   std::atomic<std::weak_ptr<pipeline::completion_handler>> _execution_completion;
 
   cucascade::io::io_context_registry _ioctx_registry;
+  /// Runtime-scoped admission of scan I/O.  Built in the constructor and never
+  /// null afterwards.
+  std::unique_ptr<io_exec_runtime> _io_exec;
+
+  /// The distinct pinned caches of the path-routed contexts alive right now,
+  /// each kept alive by its context for as long as the caller holds the result.
+  [[nodiscard]] std::vector<std::shared_ptr<cucascade::io::ioctx>> routed_cache_owners() const;
 };
 
 /**

@@ -53,6 +53,10 @@ namespace sirius::scan_manager {
 class readahead_scan_manager;
 }  // namespace sirius::scan_manager
 
+namespace sirius::io {
+class split_interest;
+}  // namespace sirius::io
+
 namespace sirius::op::scan {
 
 //===----------------------------------------------------------------------===//
@@ -503,6 +507,11 @@ class scan_operator_input : public op::operator_data {
   prefetch_phase _prefetch_phase{prefetch_phase::idle};
   /// See @ref set_prefetch_staging_deferred.
   bool _prefetch_staging_deferred{false};
+  /// On the leased path, this split's standing interest in each source it
+  /// reads: installed in @ref prepare_prefetch, published in
+  /// @ref publish_prefetch, and retired when the split is disposed -- or
+  /// earlier, by the read of its source.  Empty on the managed path.
+  std::vector<std::shared_ptr<sirius::io::split_interest>> _leased_interests;
 };
 
 }  // namespace sirius::op::scan

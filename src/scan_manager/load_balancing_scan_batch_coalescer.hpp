@@ -36,6 +36,10 @@
 #include <memory>
 #include <stop_token>
 
+namespace sirius::io {
+class leased_reads;
+}  // namespace sirius::io
+
 namespace sirius::scan_manager {
 
 struct databatch_provider {
@@ -117,6 +121,9 @@ class load_balancing_scan_batch_coalescer {
     /// Whether this slot's splits leave attaching cache staging buffers to the
     /// readahead (see @c scan_manager_config::defers_prefetch_staging).
     bool defer_prefetch_staging{false};
+    /// The query's reads admitted through the I/O execution manager, stamped
+    /// onto every split this slot constructs; null on the managed path.
+    std::shared_ptr<sirius::io::leased_reads> leased_reads;
     op::scan::sirius_gpu_scan_operator* scan_op = nullptr;
   };
 
@@ -131,8 +138,9 @@ class load_balancing_scan_batch_coalescer {
   metadata_processing_state* register_pipeline(
     op::scan::sirius_gpu_scan_operator* scan_op,
     std::shared_ptr<balancing_strategy> balancer,
-    std::shared_ptr<readahead_scan_manager> readahead = nullptr,
-    bool defer_prefetch_staging                       = false);
+    std::shared_ptr<readahead_scan_manager> readahead      = nullptr,
+    bool defer_prefetch_staging                            = false,
+    std::shared_ptr<sirius::io::leased_reads> leased_reads = nullptr);
 
   void register_coordinator_source(op::scan::sirius_gpu_scan_operator*,
                                    split_provider&,

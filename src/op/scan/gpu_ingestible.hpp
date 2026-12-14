@@ -142,6 +142,12 @@ class gpu_ingestible : public std::enable_shared_from_this<gpu_ingestible> {
   /// device outside them can be released.
   virtual void set_admitted_gpus(std::span<int const> /*gpu_ids*/) {}
 
+  /// The reads of the admitted query that go through the I/O execution manager, or null when
+  /// the query reads on the managed path. Given once per attempt, before the query's metadata
+  /// is prepared: a footer missing from the metadata store is then read on protected metadata
+  /// capacity instead of queueing behind scan traffic.
+  virtual void set_leased_reads(std::shared_ptr<sirius::io::leased_reads> /*leased*/) {}
+
   /// Complete any metadata preparation deferred out of the constructor. Idempotent; throws on
   /// failure. Called by the scan manager before it builds a disk-reading split_provider.
   virtual void ensure_metadata_prepared() {}

@@ -26,7 +26,9 @@
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/io/cache/fs_cache.hpp>
 #include <cucascade/io/io_context.hpp>
+#include <cucascade/io/range.hpp>
 #include <data/sirius_converter_registry.hpp>
+#include <io/leased_reads.hpp>
 #include <late_mat/column_origin.hpp>
 #include <op/dynamic_filter/sirius_dynamic_filter.hpp>
 #include <op/scan/decoded_batch_representation.hpp>
@@ -214,10 +216,37 @@ void scan_operator_input::prepare_prefetch()
   // it returns -- so a split published before its datasources carry prefetch
   // handles is one the worker collects, finds nothing to issue for, and retires
   // from the prefetch order for good.
+  auto const& leased = stored->leased_reads();
   for (auto const& hint : stored->fadvise_hints()) {
-    if (hint.datasource && !hint.ranges.empty()) {
-      hint.datasource->fadvise(hint.ranges, preferred_device);
+    if (!hint.datasource) { continue; }
+    bool const covered = leased && leased->covers(*hint.datasource);
+    // Whichever route materializes the split -- the bulk read, cuDF's general
+    // reader, the native decoder -- a covered source's reads are the query's:
+    // bound here, before the split is visible, every call on the datasource is
+    // admitted through the query's grant.
+    if (covered) { leased->bind(hint.datasource); }
+    if (hint.ranges.empty()) { continue; }
+    if (covered) {
+      // A leased read goes from the transport into the query's own window: it
+      // neither consults nor fills the pinned cache, so a cache hint would
+      // name chunks nothing reads.  What stands in for it is the split's
+      // interest, which tells read-ahead what the split will read and
+      // allocates nothing until a window was borrowed for it.  Installed here,
+      // outside the publication gate and before the split is visible.
+      std::vector<cucascade::io::range> ranges;
+      ranges.reserve(hint.ranges.size());
+      for (auto const& range : hint.ranges) {
+        if (range.offset() < 0 || range.size() <= 0) { continue; }
+        ranges.push_back(
+          {static_cast<std::size_t>(range.offset()), static_cast<std::size_t>(range.size())});
+      }
+      if (auto interest =
+            leased->install(hint.datasource, ranges, preferred_device, _operator_id)) {
+        _leased_interests.push_back(std::move(interest));
+      }
+      continue;
     }
+    hint.datasource->fadvise(hint.ranges, preferred_device);
   }
   // Ordered before any read by the publication below, like the hints themselves.
   stored->set_prefetch_device(preferred_device);
@@ -243,6 +272,11 @@ void scan_operator_input::publish_prefetch()
   _prefetch_phase = prefetch_phase::published;
   if (!has_scan_metadata()) return;
   auto const& stored = std::get<std::shared_ptr<scan_info>>(materialization_info);
+  // On the leased path publication only queues the split with the read-ahead
+  // scheduler and wakes it; nothing here waits for a prefetch or for capacity.
+  for (auto const& interest : _leased_interests) {
+    interest->publish();
+  }
   // The publication barrier.  register_scan_task takes the readahead's mutex,
   // which the worker also takes to collect, so the hints above are ordered
   // before any read of them on the worker's side.  Keep this last.
@@ -302,6 +336,21 @@ void scan_operator_input::update(cucascade::io::cache::scan_stage site) const
       try {
         wake_cache_evictors(*task);
       } catch (...) {  // NOLINT(bugprone-empty-catch)
+      }
+    }
+  }
+  // The leased path's side of the same report.  Once the consumer is preparing
+  // the split, read-ahead issues nothing more for it; once it is disposed --
+  // consumed, rejected at publication, or dropped -- its interest ends, which
+  // returns whatever was staged for it.  Both are idempotent.
+  if (!_leased_interests.empty()) {
+    if (site == cucascade::io::cache::scan_stage::disposed) {
+      for (auto const& interest : _leased_interests) {
+        interest->retire();
+      }
+    } else if (site >= cucascade::io::cache::scan_stage::preparing) {
+      for (auto const& interest : _leased_interests) {
+        interest->overtake();
       }
     }
   }

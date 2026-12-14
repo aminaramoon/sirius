@@ -20,6 +20,7 @@
 #include "creator/config.hpp"
 #include "exec/config.hpp"
 #include "exec/thread_defaults.hpp"
+#include "io_exec/types.hpp"
 #include "scan_manager/preparation_options.hpp"
 
 #include <cucascade/io/config.hpp>
@@ -368,6 +369,14 @@ struct scan_manager_config {
   /// for a local (uring) device (see @ref prefetch_strategy).  Set it to pin one
   /// strategy whatever the backend.
   std::optional<prefetch_strategy> readahead_strategy{};
+
+  /// Which path scan reads take.  @c managed (the default) is the path that
+  /// existed before the I/O execution manager: shared queues and managed
+  /// staging.  @c leased admits each read through the manager -- execution
+  /// capacity and a physically backed window together -- and is settled per
+  /// query and backend: a backend with no leased read path keeps the managed
+  /// one, and says so in the log.
+  ::sirius::io_exec::execution_path io_execution{::sirius::io_exec::execution_path::managed};
 
   /// Scans the executor can have running at once — the pipeline pool's width.
   /// The budget @c opportunistic schedules against, since one prefetch per

@@ -1,6 +1,8 @@
 target_sources(
   sirius_objects
   PRIVATE preparation_coordinator.cpp
+          io_exec_runtime.cpp
+          leased_scan_io.cpp
           coordinator_pool.cpp
           native_reader_executor.cpp
           preparation.cpp

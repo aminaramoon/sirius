@@ -25,6 +25,12 @@ class parquet_scan_core {
   {
     _execution_completion = std::move(c);
   }
+  /// The admitted query's leased reads, or null; set before metadata preparation starts, like
+  /// the completion handler. Footer misses of a source they cover are read through them.
+  void set_leased_reads(std::shared_ptr<sirius::io::leased_reads> leased)
+  {
+    _leased_reads = std::move(leased);
+  }
   /// Owns the Parquet bind data for the lifetime of the composing ingestible.
   explicit parquet_scan_core(std::unique_ptr<parquet_ingestible_table_info> info,
                              parquet_source_kind source_kind = parquet_source_kind::PLAIN_PARQUET);
@@ -120,6 +126,7 @@ class parquet_scan_core {
     filtered_table const& input) const;
 
   std::shared_ptr<pipeline::completion_handler> _execution_completion;
+  std::shared_ptr<sirius::io::leased_reads> _leased_reads;
   /// Read one file's footer, prune its row groups against the filter, and record
   /// per-row-group byte accounting. Returns a single @c parquet_file_scan_info.
   /// Runs on a scan-manager dispatcher thread (the task returned by

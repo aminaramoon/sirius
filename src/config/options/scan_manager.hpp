@@ -905,6 +905,13 @@ struct scan_manager_options : block_base<scan_manager_options> {
     option<scan_manager::prefetch_strategy>("readahead_strategy")
       .describe("when the scan readahead issues reads")
       .build();
+  /// managed: the pre-existing read path.  leased: reads are admitted by the
+  /// I/O execution manager, per query and backend.
+  config_option<io_exec::execution_path> io_execution =
+    option<io_exec::execution_path>("io_execution")
+      .fallback(io_exec::execution_path::managed)
+      .describe("scan read path: managed, or leased through the I/O execution manager")
+      .build();
 
   uring_options uring;
   rest_options rest;
@@ -931,6 +938,7 @@ struct scan_manager_options : block_base<scan_manager_options> {
       max_readahead_scans,
       max_readahead_bytes,
       readahead_strategy,
+      io_execution,
       sub("uring", uring),
       sub("rest", rest),
       sub("cufile", cufile),
