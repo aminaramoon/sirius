@@ -200,6 +200,57 @@ class pipeline_memory_history {
   }
 
   /**
+   * @brief Estimate output bytes for a new task given its estimation basis.
+   *
+   * Uses the same proximity-weighted historical ratio average as @ref estimate_peak_memory over
+   * completed tasks with recorded output sizes, falling back to @ref totals() when no ring
+   * record carries an output size.
+   *
+   * @param estimated_bytes The estimation basis for the new task.
+   * @return The estimated output size in bytes, or nullopt if no output history exists.
+   */
+  [[nodiscard]] std::optional<std::size_t> estimate_output_bytes(std::size_t estimated_bytes) const
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+
+    if (estimated_bytes == 0) { return std::nullopt; }
+
+    double weighted_ratio_sum = 0.0;
+    double weight_sum         = 0.0;
+
+    for (const auto& rec : _records) {
+      if (!rec.output_bytes.has_value()) { continue; }
+      double ratio =
+        static_cast<double>(*rec.output_bytes) / static_cast<double>(rec.estimated_bytes);
+      double log_ratio = std::abs(
+        std::log(static_cast<double>(rec.estimated_bytes) / static_cast<double>(estimated_bytes)));
+      double weight = 1.0 / (1.0 + log_ratio);
+
+      weighted_ratio_sum += ratio * weight;
+      weight_sum += weight;
+    }
+
+    double avg_ratio = 0.0;
+    if (weight_sum > 0.0) {
+      avg_ratio = weighted_ratio_sum / weight_sum;
+    } else if (auto const total_ratio = _totals.ratio(); total_ratio.has_value()) {
+      avg_ratio = *total_ratio;
+    } else {
+      return std::nullopt;
+    }
+
+    double const scaled_estimate = static_cast<double>(estimated_bytes) * avg_ratio;
+    if (!(scaled_estimate > 0.0)) { return std::size_t{0}; }
+
+    constexpr auto max_size = std::numeric_limits<std::size_t>::max();
+    if (!std::isfinite(scaled_estimate) || scaled_estimate >= static_cast<double>(max_size)) {
+      return max_size;
+    }
+
+    return static_cast<std::size_t>(scaled_estimate);
+  }
+
+  /**
    * @brief Get the number of records currently stored.
    */
   [[nodiscard]] std::size_t size() const

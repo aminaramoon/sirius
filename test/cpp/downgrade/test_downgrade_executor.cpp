@@ -861,3 +861,96 @@ TEST_CASE("request_free_memory partial fulfillment returns actual bytes freed",
 
   executor.stop();
 }
+
+TEST_CASE("monitor does not spill idle batches when a large task reservation has small residual",
+          "[downgrade_executor]")
+{
+  sirius::converter_registry::reset_for_testing();
+
+  constexpr size_t gpu_capacity  = 256ull << 20;  // 256 MiB
+  constexpr size_t host_capacity = 1ull << 30;    // 1 GiB
+  cucascade::memory::reservation_manager_configurator builder;
+  builder.set_number_of_gpus(1)
+    .set_gpu_usage_limit(gpu_capacity)
+    .set_reservation_fraction_per_gpu(1.0)
+    .set_downgrade_fractions_per_gpu(0.75, 0.72)
+    .set_per_numa_region_capacity(host_capacity)
+    .use_gpu_id_as_host_id()
+    .set_reservation_fraction_per_numa_region(0.9);
+
+  auto mem_mgr =
+    std::make_unique<sirius::memory::sirius_memory_reservation_manager>(builder.build());
+  sirius::converter_registry::initialize();
+
+  auto* gpu_space = get_gpu_space(*mem_mgr);
+  REQUIRE(gpu_space != nullptr);
+
+  sirius::exec::query_lifecycle_registry lifecycle;
+  lifecycle.open_query(kTestQueryId);
+  sirius::data::data_repository_manager_registry repo_registry;
+  auto& repo_mgr = *repo_registry.create_for_query(kTestQueryId);
+  auto repo      = std::make_unique<cucascade::shared_data_repository>();
+
+  // Place 4 idle batches on GPU (4 MiB each -> 16 MiB total, well below 192 MiB trigger).
+  std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+  for (int i = 0; i < 4; ++i) {
+    auto batch = make_gpu_batch(*gpu_space, /*num_rows=*/1024 * 1024);
+    batches.push_back(batch);
+    repo->add_data_batch(batch);
+  }
+  repo_mgr.add_new_repository(1, "out", std::move(repo));
+
+  auto const idle_bytes = gpu_space->get_total_unclaimed_bytes();
+  REQUIRE(idle_bytes > 0);
+
+  // Phase 1: running task reserves 216 MiB (total allocated > 75% trigger), but only 4 MiB is
+  // expected to persist after release -> projected pressure is ~20 MiB (< 192 MiB trigger).
+  auto task_res = gpu_space->make_reservation_or_null(216ull << 20, 4ull << 20);
+  REQUIRE(task_res != nullptr);
+  REQUIRE_FALSE(gpu_space->should_downgrade_memory());
+
+  sirius::exec::downgrade_executor_config cfg{
+    .thread_pool    = {.num_threads = 2, .thread_name_prefix = "test_downgrade"},
+    .monitor_period = std::chrono::milliseconds{10}};
+  downgrade_executor executor(lifecycle, cfg, repo_registry, GPU_SPACE_ID, gpu_space, *mem_mgr);
+  executor.start();
+
+  // Give the monitor several cycles; it must not fire or evict any idle GPU batch.
+  std::this_thread::sleep_for(std::chrono::milliseconds{80});
+  CHECK(executor.monitor_requests_issued_for_testing() == 0);
+  for (auto& b : batches) {
+    CHECK(get_batch_tier(*b) == cucascade::memory::Tier::GPU);
+  }
+
+  // Phase 2: reservation whose expected residual pushes (unclaimed + expected_residual) just past
+  // the 75% (192 MiB) trigger while staying below the 72% (184.32 MiB) stop threshold -> monitor
+  // spills only enough idle batches to drop below stop, leaving at least one batch on GPU.
+  task_res.reset();
+  constexpr size_t trigger_bytes = static_cast<size_t>(gpu_capacity * 0.75);
+  auto const residual_to_trigger = (trigger_bytes - idle_bytes) + (1ull << 20);
+  auto task_res2 = gpu_space->make_reservation_or_null(200ull << 20, residual_to_trigger);
+  REQUIRE(task_res2 != nullptr);
+  REQUIRE(gpu_space->should_downgrade_memory());
+
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+  while (!gpu_space->should_stop_downgrading_memory() &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{10});
+  }
+  CHECK(gpu_space->should_stop_downgrading_memory());
+  CHECK(executor.monitor_requests_issued_for_testing() >= 1);
+
+  size_t host_count = 0;
+  size_t gpu_count  = 0;
+  for (auto& b : batches) {
+    if (get_batch_tier(*b) == cucascade::memory::Tier::HOST) {
+      ++host_count;
+    } else if (get_batch_tier(*b) == cucascade::memory::Tier::GPU) {
+      ++gpu_count;
+    }
+  }
+  CHECK(host_count > 0);
+  CHECK(gpu_count > 0);
+
+  executor.stop();
+}

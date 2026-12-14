@@ -50,6 +50,7 @@ struct reservation_size_info {
   std::size_t peak_memory_estimate = 0;  ///< Predicted operator peak; 2*input_basis if no history
   std::size_t retry_reservation_floor = 0;      ///< OOM-derived lower bound
   std::size_t reservation_size        = 0;      ///< max(normal estimate, retry floor)
+  std::size_t expected_residual_bytes = 0;      ///< Expected bytes remaining live after release
   bool had_history                    = false;  ///< Estimate used pipeline history
   /// The input excludes the task from the pipeline's memory history
   /// (operator_data::exclude_from_memory_history): no estimate is read from it, no peak written.

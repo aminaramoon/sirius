@@ -820,7 +820,7 @@ bool downgrade_executor::has_viable_downgrade_target() const
     // try/catch is belt-and-suspenders: this runs on the monitor thread, which must never throw.
     if (probe_bytes > host->get_max_memory()) { continue; }
     try {
-      if (auto probe = host->make_reservation_or_null(probe_bytes)) { return true; }
+      if (auto probe = host->make_reservation_or_null(probe_bytes, std::size_t{0})) { return true; }
     } catch (const std::exception& e) {
       SIRIUS_LOG_DEBUG("[downgrade] [{}] host viability probe failed: {}", _source_label, e.what());
     }
@@ -901,9 +901,11 @@ void downgrade_executor::monitor_loop()
           // request round-trip -- not one per candidate batch like the convert errors.
           SIRIUS_LOG_INFO(
             "[downgrade][monitor] [{}] memory pressure: requesting downgrade of {} bytes "
-            "(monitor request #{})",
+            "(unclaimed={}, expected_residual={}, monitor request #{})",
             _source_label,
             amount,
+            _memory_space->get_total_unclaimed_bytes(),
+            _memory_space->get_expected_residual_reserved_bytes(),
             issued);
           // Fire-and-forget: monitor does not wait for the result
           _request_queue.push(std::move(req));
