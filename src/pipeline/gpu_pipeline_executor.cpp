@@ -34,6 +34,7 @@
 
 #include <util/stream_check_wrapper.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <exception>
@@ -211,12 +212,14 @@ void gpu_pipeline_executor::process_task(
         gpu_task->get_task_id());
       bytes_needs = space_max;
     }
+    auto const expected_residual = std::min(reservation_info.expected_residual_bytes, bytes_needs);
     SIRIUS_LOG_TRACE(
       "[GPU:{}] GPU Pipeline Executor: Acquiring memory reservation for pipeline {} of {} bytes "
-      "for task {}. Memory available: {}, total reserved: {}, max: {}",
+      "(expected residual {} bytes) for task {}. Memory available: {}, total reserved: {}, max: {}",
       _memory_space->get_device_id(),
       gpu_task->get_pipeline_id(),
       bytes_needs,
+      expected_residual,
       gpu_task->get_task_id(),
       _memory_space->get_available_memory(),
       _memory_space->get_total_reserved_memory(),
@@ -226,7 +229,7 @@ void gpu_pipeline_executor::process_task(
     // only once it returns learns nothing it can act on -- by then the stall it
     // would have exploited is over.  A reservation that succeeds outright is the
     // common case and raises nothing.
-    auto reservation = _memory_space->make_reservation_or_null(bytes_needs);
+    auto reservation = _memory_space->make_reservation_or_null(bytes_needs, expected_residual);
     exec::query_lifecycle_registry::memory_wait_guard memory_wait_activity;
     if (!reservation || reservation->size() < bytes_needs) {
       memory_wait_activity =
@@ -245,7 +248,7 @@ void gpu_pipeline_executor::process_task(
           _memory_space != nullptr ? _memory_space->get_device_id() : -1,
           bytes_needs);
       }
-      reservation = _memory_space->make_reservation(bytes_needs);
+      reservation = _memory_space->make_reservation(bytes_needs, expected_residual);
     }
     if (!reservation) {
       SIRIUS_LOG_ERROR("GPU Pipeline Executor: Failed to acquire memory reservation for task {}",
@@ -297,16 +300,19 @@ void gpu_pipeline_executor::process_task(
       size_t freed    = 0;
       std::mutex reservation_mutex;
       try {
-        freed =
-          _downgrade_executor
-            ->request_downgrade([mem_space, bytes_needs, &new_reservation, &reservation_mutex]() {
-              std::lock_guard<std::mutex> lock(reservation_mutex);
-              if (new_reservation) { return true; }
-              auto res = mem_space->make_reservation_or_null(bytes_needs);
-              if (res && res->size() >= bytes_needs) { new_reservation = std::move(res); }
-              return new_reservation != nullptr;
-            })
-            .get();
+        freed = _downgrade_executor
+                  ->request_downgrade([mem_space,
+                                       bytes_needs,
+                                       expected_residual,
+                                       &new_reservation,
+                                       &reservation_mutex]() {
+                    std::lock_guard<std::mutex> lock(reservation_mutex);
+                    if (new_reservation) { return true; }
+                    auto res = mem_space->make_reservation_or_null(bytes_needs, expected_residual);
+                    if (res && res->size() >= bytes_needs) { new_reservation = std::move(res); }
+                    return new_reservation != nullptr;
+                  })
+                  .get();
       } catch (const std::exception& e) {
         if (_query_lifecycle.report_failure(std::current_exception(),
                                             pipe ? pipe->get_query_id() : make_query_id(0))) {
@@ -330,7 +336,7 @@ void gpu_pipeline_executor::process_task(
         reservation = std::move(new_reservation);
       } else {
         // Predicate never succeeded — try one final reservation attempt
-        reservation = _memory_space->make_reservation(bytes_needs);
+        reservation = _memory_space->make_reservation(bytes_needs, expected_residual);
       }
 
       // One INFO line per executor-driven (reserve-path) downgrade. The shortfall

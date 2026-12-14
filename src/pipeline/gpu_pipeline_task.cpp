@@ -1059,6 +1059,25 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
   auto const normal_reservation =
     memory::saturating_add(info.peak_memory_estimate, bytes_to_materialize);
   info.reservation_size = std::max(normal_reservation, info.retry_reservation_floor);
+
+  // Estimate bytes expected to remain live on GPU after the task releases its reservation
+  // (persistent output rather than transient operator scratch).
+  bool const host_bound_sink = [&]() {
+    auto const* pipeline = gs.get_pipeline();
+    if (!pipeline) { return false; }
+    auto const sink = pipeline->get_sink();
+    return sink && sink->type == op::SiriusPhysicalOperatorType::RESULT_COLLECTOR;
+  }();
+  if (host_bound_sink) {
+    info.expected_residual_bytes = 0;
+  } else {
+    std::optional<std::size_t> output_opt;
+    if (!exclude_from_history) {
+      output_opt = gs.get_memory_history().estimate_output_bytes(input_basis);
+    }
+    auto const expected_output   = output_opt.value_or(input_basis);
+    info.expected_residual_bytes = std::min(expected_output, info.reservation_size);
+  }
   return info;
 }
 

@@ -427,7 +427,7 @@ encoded_batch encode_for_spill(const cucascade::gpu_table_representation& source
   if (settings.encode_reserve_fraction > 0.0) {
     auto const bytes = static_cast<std::size_t>(settings.encode_reserve_fraction *
                                                 static_cast<double>(out.uncompressed_bytes));
-    auto reservation = space.make_reservation_or_null(bytes);
+    auto reservation = space.make_reservation_or_null(bytes, std::size_t{0});
     if (!reservation) {
       throw spill_compression_declined("no GPU headroom for a " + std::to_string(bytes) +
                                        " byte encode");

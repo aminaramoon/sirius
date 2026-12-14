@@ -2286,3 +2286,41 @@ TEST_CASE(
   retry.reset();
   REQUIRE(source_lifetime.expired());
 }
+
+TEST_CASE("pipeline_memory_history estimates output bytes from completed task records",
+          "[pipeline][memory_history]")
+{
+  sirius::pipeline::pipeline_memory_history history;
+
+  // Empty history yields nullopt.
+  CHECK_FALSE(history.estimate_output_bytes(1024).has_value());
+  CHECK_FALSE(history.estimate_output_bytes(0).has_value());
+
+  // Failed-only (OOM) records have no output_bytes and do not produce an output estimate.
+  history.record_on_failure(1000, 4000);
+  CHECK_FALSE(history.estimate_output_bytes(1000).has_value());
+
+  // Completed record with 25% output ratio.
+  history.record({.estimated_bytes = 1000, .peak_memory_bytes = 3000, .output_bytes = 250});
+  auto est = history.estimate_output_bytes(2000);
+  REQUIRE(est.has_value());
+  CHECK(*est == 500);
+
+  // Zero-output records yield 0 rather than nullopt.
+  sirius::pipeline::pipeline_memory_history zero_out;
+  zero_out.record({.estimated_bytes = 1000, .peak_memory_bytes = 2000, .output_bytes = 0});
+  auto zero_est = zero_out.estimate_output_bytes(1000);
+  REQUIRE(zero_est.has_value());
+  CHECK(*zero_est == 0);
+
+  // Peak-excluded records still populate totals and feed the fallback ratio.
+  sirius::pipeline::pipeline_memory_history excluded_only;
+  excluded_only.record({.estimated_bytes   = 1000,
+                        .peak_memory_bytes = 5000,
+                        .output_bytes      = 200,
+                        .ratio_eligible    = true,
+                        .peak_eligible     = false});
+  auto excluded_est = excluded_only.estimate_output_bytes(3000);
+  REQUIRE(excluded_est.has_value());
+  CHECK(*excluded_est == 600);
+}
