@@ -61,7 +61,9 @@
 #include <cuda_runtime_api.h>
 
 #include <cucascade/cudf/disk_io_context.hpp>
+#include <cucascade/cudf/remote_io_context.hpp>
 #include <cucascade/io/io_context.hpp>
+#include <cucascade/io/object_store_config.hpp>
 #include <cucascade/memory/common.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
 #include <cucascade/memory/numa_pinned_host_tcache_resource.hpp>
@@ -91,10 +93,12 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace duckdb {
 
@@ -1070,6 +1074,124 @@ void SiriusContext::restore_cudf_pinned_memory_resource() noexcept
   prev_pinned_mr_.reset();
 }
 
+std::size_t SiriusContext::attach_remote_spill(cucascade::io::object_store_config object_store)
+{
+  using cucascade::memory::Tier;
+  if (!memory_manager_) {
+    throw std::runtime_error("SiriusContext::attach_remote_spill: the context is not initialized");
+  }
+  std::lock_guard lock{remote_spill_attach_mutex_};
+  auto const spaces = memory_manager_->get_memory_spaces_for_tier(Tier::REMOTE);
+  std::size_t bound = 0;
+  for (auto const* space : spaces) {
+    if (space->get_io_context()) { ++bound; }
+  }
+  if (bound == spaces.size()) { return bound; }
+
+  auto const& remote   = config_.get_remote_spill_config();
+  auto const env_value = [](char const* name) -> std::string {
+    auto const* value = std::getenv(name);
+    return value != nullptr ? value : "";
+  };
+  // Never complete one half of a configured identity from a different one: the environment's
+  // pair is used only when neither key is set.
+  if (object_store.access_key.empty() && object_store.secret_key.empty()) {
+    object_store.access_key    = env_value("AWS_ACCESS_KEY_ID");
+    object_store.secret_key    = env_value("AWS_SECRET_ACCESS_KEY");
+    object_store.session_token = env_value("AWS_SESSION_TOKEN");
+  }
+  if (!remote.endpoint.empty()) { object_store.endpoint = remote.endpoint; }
+  if (!remote.region.empty()) { object_store.region = remote.region; }
+  if (remote.signing_mode) { object_store.s3_signing_mode = *remote.signing_mode; }
+  if (object_store.region.empty()) { object_store.region = env_value("AWS_REGION"); }
+  if (object_store.region.empty()) { object_store.region = env_value("AWS_DEFAULT_REGION"); }
+  if (object_store.region.empty()) { object_store.region = "us-east-1"; }
+  if (object_store.endpoint.empty()) {
+    object_store.endpoint = "https://s3." + object_store.region + ".amazonaws.com";
+  }
+  if (object_store.access_key.empty() || object_store.secret_key.empty()) {
+    SIRIUS_LOG_WARN(
+      "SiriusContext: remote spill disabled for {} REMOTE space(s): missing credentials; supply "
+      "an object-store configuration before initialization, set AWS_ACCESS_KEY_ID / "
+      "AWS_SECRET_ACCESS_KEY, or call attach_remote_spill() once they are known",
+      spaces.size() - bound);
+    return bound;
+  }
+
+  cucascade::remote_io_context_options options;
+  options.rest = config_.get_scan_manager_config().rest;
+  // Reactors only for the GPUs Sirius uses: a restore reads into device memory on one of them.
+  if (options.rest.devices.empty()) {
+    for (auto const* gpu : memory_manager_->get_memory_spaces_for_tier(Tier::GPU)) {
+      options.rest.devices.push_back(gpu->get_device_id());
+    }
+  }
+  options.n_reactors                = remote.n_reactors;
+  options.staging_bytes_per_reactor = remote.staging_bytes;
+  auto const endpoint               = object_store.endpoint;
+  options.object_store              = std::move(object_store);
+  // One context serves every REMOTE space: they share the endpoint and the credentials.
+  auto context = cucascade::make_remote_io_context(options);
+  for (auto const* space : spaces) {
+    if (space->get_io_context()) { continue; }
+    memory_manager_->get_memory_space(Tier::REMOTE, space->get_device_id())
+      ->set_io_context(context);
+    ++bound;
+    SIRIUS_LOG_INFO(
+      "SiriusContext: REMOTE space {} spills to {} through {} ({} reactor(s) per GPU, {} MiB "
+      "upload staging)",
+      space->get_device_id(),
+      space->get_remote_uri_prefix(),
+      endpoint,
+      remote.n_reactors,
+      (remote.n_reactors * remote.staging_bytes) >> 20);
+  }
+  return bound;
+}
+
+void SiriusContext::drain_remote_removals_for_shutdown() noexcept
+{
+  if (!memory_manager_) { return; }
+  auto const spaces  = memory_manager_->get_memory_spaces_for_tier(cucascade::memory::Tier::REMOTE);
+  auto const timeout = config_.get_remote_spill_config().shutdown_removal_timeout;
+  cucascade::remote_removal_drain_result result{};
+  try {
+    std::vector<std::shared_ptr<cucascade::io::ioctx>> contexts;
+    contexts.reserve(spaces.size());
+    for (auto const* space : spaces) {
+      if (auto context = space->get_io_context()) { contexts.push_back(std::move(context)); }
+    }
+    if (contexts.empty()) { return; }
+    // Repositories and workers are gone: nothing can submit further removals on these contexts.
+    result = cucascade::drain_remote_object_removals(contexts, timeout);
+  } catch (...) {
+    // An allocation failure must not skip the cancellation during a noexcept rollback: drain one
+    // context at a time without allocating, cancelling at once rather than waiting again.
+    for (auto const* space : spaces) {
+      try {
+        if (auto context = space->get_io_context()) {
+          auto const cancelled = cucascade::drain_remote_object_removals(
+            std::span<std::shared_ptr<cucascade::io::ioctx> const>{&context, 1},
+            std::chrono::milliseconds{0});
+          result.abandoned += cancelled.abandoned;
+          result.timed_out = result.timed_out || cancelled.timed_out;
+        }
+      } catch (...) {
+      }
+    }
+  }
+  if (result.timed_out) {
+    try {
+      SIRIUS_LOG_WARN(
+        "SiriusContext: abandoned {} pending REMOTE object removal(s) after {} ms; the objects "
+        "are left to the bucket's lifecycle rule",
+        result.abandoned,
+        timeout.count());
+    } catch (...) {
+    }
+  }
+}
+
 void SiriusContext::initialize(const sirius::config::user_config& config)
 {
   initialize(sirius::parsed_sirius_config::from_user_config(config));
@@ -1106,7 +1228,13 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
   if (discovery.get_topology().num_gpus == 0) {
     throw std::runtime_error("SiriusContext::initialize: no GPUs discovered");
   }
-  config_ = config.resolve(discovery.get_topology());
+  {
+    // Keep credentials installed through get_config().set_object_store_config() before
+    // initialize(): resolving never obtains them from the configuration file.
+    auto object_store = config_.get_scan_manager_config().object_store;
+    config_           = config.resolve(discovery.get_topology());
+    config_.set_object_store_config(std::move(object_store));
+  }
   startup_affinity.emplace(config_.get_worker_startup_cpus());
   // The spill converters run on downgrade threads with no client context, so they
   // read process-wide settings rather than this configuration.
@@ -1182,13 +1310,20 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
   telemetry_context_ = sirius::telemetry::telemetry_context::create(
     std::move(quent_context), config_.get_telemetry_config(), memory_manager_.get());
 
+  // REMOTE spaces spill through an io context of their own (reactors, connections and pinned
+  // staging apart from the scan manager's), attached here once: unlike DISK there is no default
+  // to adopt lazily, because it needs credentials. attach_remote_spill() attaches it later when
+  // they are not known yet.
+  auto const remote_spill_spaces =
+    attach_remote_spill(config_.get_scan_manager_config().object_store);
+
   {
     auto disk_spaces = memory_manager_->get_memory_spaces_for_tier(cucascade::memory::Tier::DISK);
-    if (disk_spaces.empty()) {
+    if (disk_spaces.empty() && remote_spill_spaces == 0) {
       SIRIUS_LOG_WARN(
-        "SiriusContext: disk memory space is not configured; spilling GPU or HOST data to disk is "
-        "disabled. If queries run out of GPU/HOST memory, downgrades to disk will not be "
-        "possible.");
+        "SiriusContext: no disk or usable remote memory space is configured; spilling GPU or "
+        "HOST data below the host tier is disabled. If queries run out of GPU/HOST memory, "
+        "downgrades to disk or an object store will not be possible.");
     }
   }
 
@@ -1497,6 +1632,12 @@ void SiriusContext::release_resources() noexcept
   // downgrade executors (the only other holders of a manager reference) were stopped above, so
   // no borrower can outlive this.
   data_repository_registry_.clear();
+
+  // Releasing a spilled batch removes its object asynchronously, and the removal queue holds each
+  // REMOTE io context until its removals settle. Wait for them for at most the configured
+  // timeout, then cancel what is left by shutting those contexts down. The spaces' own
+  // references go with memory_manager_.reset() below, still before CUDA teardown.
+  drain_remote_removals_for_shutdown();
 
   // Restore the previous cuDF pinned memory resource and threshold before destroying the
   // slab allocator — cuDF holds a non-owning reference and would dangle after reset().

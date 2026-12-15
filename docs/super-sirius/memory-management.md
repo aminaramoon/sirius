@@ -4,7 +4,8 @@ This document covers the memory tier hierarchy, reservation system, downgrade ex
 
 ## Memory Tier Hierarchy
 
-Super Sirius uses cuCascade for tiered memory management across three tiers:
+Super Sirius uses cuCascade for tiered memory management across four tiers. GPU and Host are
+always present; Disk and Remote are optional spill targets:
 
 ```
 ┌──────────────────────────┐
@@ -15,9 +16,14 @@ Super Sirius uses cuCascade for tiered memory management across three tiers:
 │  Pinned pools per NUMA   │  Used for caching, GPU↔CPU transfer
 ├──────────────────────────┤
 │  Disk (Tier 2)           │  Slow, limited by filesystem space
-│  Spill files on mount    │  Last resort for extreme pressure
+│  Spill files on mount    │  Spill target under memory pressure
+├──────────────────────────┤
+│  Remote (Tier 3)         │  Slowest, bounded by the bucket
+│  Objects in an S3 store  │  Spill target after Disk, or without one
 └──────────────────────────┘
 ```
+
+GPU and Host data spills to Disk or Remote. Nothing moves from Disk to Remote.
 
 Each tier has configurable thresholds:
 
@@ -69,6 +75,14 @@ mount_paths;                    // directories for spill files
 memory_capacity = 1TB;          // reservation / in-flight conversion bound, not a stored-file quota
 ```
 
+**Remote Memory Space:**
+```cpp
+remote_id;
+uri_prefix;                     // s3://bucket[/prefix] the spill objects are written under
+memory_capacity = 1PiB;         // reservation / in-flight conversion bound, not a stored-object quota
+io_context;                     // attached by SiriusContext::attach_remote_spill(); none = not a target
+```
+
 ### DISK I/O and ownership
 
 Raw spills and compressed `.hpln` spills use the same per-space
@@ -113,6 +127,44 @@ I/O; factory DISK contexts do not arm `fs_cache`. The scan manager's contexts, b
 reactor counts and cache configuration are independent and are not shared with DISK by
 default. No new YAML settings or backend registration are needed; see
 [Disk Memory](configuration.md#disk-memory-siriusmemorydisk).
+
+### REMOTE I/O and ownership
+
+A REMOTE space spills to an S3-compatible object store through a REST
+`std::shared_ptr<cucascade::io::ioctx>` held by the space. Unlike DISK there is no default to
+adopt lazily, because the context needs credentials: a REMOTE space without a context is not a
+downgrade target, and nothing reserves in it or converts into it.
+
+`SiriusContext::attach_remote_spill(object_store)` builds the context with
+`cucascade::make_remote_io_context` and attaches it with `memory_space::set_io_context`.
+`initialize()` calls it with the scan manager's programmatic object-store configuration; an
+embedder calls it again once credentials are known. It is idempotent: a space that already has
+a context keeps it, and the return value is the number of REMOTE spaces with one. Credentials
+are the object-store configuration's or, when it sets neither key, the AWS environment's; they
+never come from YAML or a SQL secret
+(see [Remote Memory](configuration.md#remote-memory-siriusmemoryremote)).
+
+One context serves every REMOTE space, since they share the endpoint and the credentials. It
+is separate from the scan contexts: it has its own REST reactors (`memory.remote.n_reactors`
+for each GPU Sirius uses, so a restore reads into device memory on a reactor of that GPU) and
+its own pinned staging for the upload parts (`n_reactors × memory.remote.staging_bytes`, at
+least two parts of `rest.write_part_bytes`). It takes the scan manager's REST transport and TLS
+settings but shares no reactors, connections or HOST-space memory with scans, and is not
+admitted through the leased scan I/O budget.
+
+The raw converters (`gpu_table_representation` / `host_data_representation` ↔
+`remote_data_representation`, registered by cuCascade's `register_builtin_converters()`) write
+one object per batch under the space's URI prefix, as a single PUT or a multipart upload
+committed on flush, and read it back with ranged GETs. A `remote_data_representation` deletes
+its object when it is destroyed; the deletion is queued on the context rather than awaited.
+`release_resources()` drains those removals after the repositories are gone and before the
+memory manager is destroyed, waiting at most `memory.remote.shutdown_removal_timeout_ms` and
+cancelling the rest with a warning. Cancelled deletions, crash leftovers and unfinished
+multipart uploads stay in the bucket, so the bucket needs a lifecycle rule.
+
+Two kinds of data never go to REMOTE: a batch that is already Simpatico-compressed (the
+remote converters take raw representations only), and DISK data (there is no DISK↔REMOTE
+converter, and DISK and REMOTE spaces are never downgrade sources).
 
 ## Parquet scan working sets
 
@@ -175,11 +227,11 @@ One `downgrade_executor` per memory space monitors pressure and moves data to lo
 
 - **Processing thread**: dequeues `downgrade_request` objects sequentially from an `interruptible_mpmc` queue
 - **Monitor thread** (if `monitor_period > 0`): each cycle, if the memory space reports `should_downgrade_memory()`, it applies a **stateless viability gate** (`has_viable_downgrade_target()`) before enqueuing. A request is only fired when a lower tier could plausibly accept the data:
-  - A configured DISK tier is always a viable target.
-  - Without DISK, only a GPU source has a lower tier (HOST). Viability is confirmed by probing each HOST space with a chunk-sized `make_reservation_or_null` (released immediately) — the ground truth for whether downgraded data can actually land, since HOST capacity reflects both live reservations and already-stored downgraded data.
-  - If no target is viable (e.g. idle GPU batches whose only lower tier is a full HOST with no DISK configured), the monitor **backs off** for that cycle without enqueuing, warning once per stall episode. The gate is re-evaluated every cycle with no latched state, so the monitor resumes automatically the instant HOST frees space or GPU pressure drops.
+  - A spill sink (`has_spill_sink()`) is always a viable target for a GPU or HOST source: a configured DISK space, or a REMOTE space with an I/O context attached. A REMOTE space without a context does not count.
+  - Without a spill sink, only a GPU source has a lower tier (HOST). Viability is confirmed by probing each HOST space with a chunk-sized `make_reservation_or_null` (released immediately) — the ground truth for whether downgraded data can actually land, since HOST capacity reflects both live reservations and already-stored downgraded data.
+  - If no target is viable (e.g. idle GPU batches whose only lower tier is a full HOST with no spill sink), the monitor **backs off** for that cycle without enqueuing, warning once per stall episode. The gate is re-evaluated every cycle with no latched state, so the monitor resumes automatically the instant HOST frees space or GPU pressure drops.
   - On a GPU executor a monitor request spills only idle repository batches, never the inputs of queued tasks (see Tier 2 below). If that cannot reach the stop threshold, the remaining shortfall is left to demand requests.
-  - A HOST-source request that passes the gate but frees nothing (cache overflow pinned or loading, or pressure from memory no request can move, such as a reservation or IO staging, with or without DISK) delays the next one: the wait starts at `monitor_period` and doubles up to `max(monitor_period, 1 s)`, warning once per stall episode, and resets as soon as a request frees memory.
+  - A HOST-source request that passes the gate but frees nothing (cache overflow pinned or loading, or pressure from memory no request can move, such as a reservation or IO staging, with or without a spill sink) delays the next one: the wait starts at `monitor_period` and doubles up to `max(monitor_period, 1 s)`, warning once per stall episode, and resets as soon as a request frees memory.
 - **Worker thread pool** (`exec::bounded_thread_pool`): executes actual data movement concurrently
 
 The monitor sleeps on an interruptible condition-variable wait rather than a plain sleep, so `stop()` wakes it immediately instead of blocking shutdown for up to a full `monitor_period`.
@@ -197,6 +249,8 @@ The downgrade executor uses a request-based model with tiered candidate fetching
    - **Tier 2 (task_scheduler queue):** Creates a `convertible_gpu_pipeline_task_provider` to extract tasks with convertible data batches from the pipeline-level task queue. Only the task's batches in the executor's source space are moved; inputs it holds in other spaces are left to that space's executor. A GPU executor skips this tier for monitor requests: a queued task runs next, so spilling its inputs to reach the monitor's stop threshold usually just brings them back a few milliseconds later. Demand requests, which a pipeline is blocked on, still use it
 4. Each candidate is dispatched to the `bounded_thread_pool` and converted via `convertible_data::convert()`. The `predicate` is evaluated both **before dispatching each candidate** (a request that is already satisfied — e.g. the caller's reservation landed, or the running query freed memory — spills nothing) and after each conversion. If it returns `true`, no new candidates are dispatched (in-flight conversions finish naturally). The promise resolves with total bytes freed.
 
+**Target order:** a candidate is offered the request's target spaces in order and lands in the first that grants a reservation for it. A GPU source tries the HOST spaces (the preferred NUMA node first), then the DISK spaces, then the REMOTE spaces that have an I/O context; a HOST source tries the DISK spaces, then those REMOTE spaces. REMOTE therefore takes what DISK cannot, or everything when there is no DISK tier; a Simpatico-compressed batch skips REMOTE targets. The request's log line reports batches and bytes per target tier (`to_host`, `to_disk`, `to_remote`).
+
 **Byte-targeted requests** (`downgrade_request::target_bytes`, set by monitor requests and `request_free_memory`) additionally stop dispatching once the *planned* bytes (freed + in-flight) cover the target, bounding overshoot to less than one batch regardless of pool width, and right-size the final pick per repository (`spill_policy.hpp`: smallest candidate that still covers the remaining deficit, ties in policy order). Together these keep a marginal overflow from evicting a whole extra multi-GB partition — the q9-class partition-spill cliff, where +0.1% of input rows doubled the spilled set and its host round-trips.
 
 **Monitor spill sizing:** crossing the *trigger* threshold starts a monitor-issued request sized to reach the *stop* threshold. The request also observes live pressure and stops once usage reaches that threshold, preserving the trigger→stop hysteresis band.
@@ -213,7 +267,7 @@ The builtin cucascade fast converter submits an entire batch's GPU→HOST copies
 
 **Files:** `src/compression/spill_compression.hpp`, `src/compression/spill_compression.cpp`, `src/compression/compressed_disk_representation.hpp`, `src/compression/compression_converters.cpp`, `src/data/convertible_data_batch.hpp`
 
-With `compression.enable_spill_compression` on, `convertible_data_batch::convert` first offers a GPU batch of at least `spill_min_batch_bytes` to the Simpatico converters when it moves to the HOST or DISK tier, and falls back to the uncompressed converters when they decline or fail, so the feature can only change how a batch is stored, never whether it spills:
+With `compression.enable_spill_compression` on, `convertible_data_batch::convert` first offers a GPU batch of at least `spill_min_batch_bytes` to the Simpatico converters when it moves to the HOST or DISK tier, and falls back to the uncompressed converters when they decline or fail, so the feature can only change how a batch is stored, never whether it spills. A batch that goes to the REMOTE tier is always stored raw, and one that is already compressed on the host is not moved there:
 
 | From | To | Converter |
 |------|----|-----------|
@@ -335,7 +389,9 @@ SF1-sized pressure config.
 |------|---------|
 | `src/memory/sirius_memory_reservation_manager.hpp` | Memory manager, tier configuration |
 | `src/downgrade/downgrade_executor.hpp` | Downgrade executor interface |
-| `src/downgrade/downgrade_executor.cpp` | Processing loop, tiered candidate fetching |
+| `src/downgrade/downgrade_executor.cpp` | Processing loop, tiered candidate fetching, target order (HOST, DISK, REMOTE) |
+| `src/data/convertible_data_batch.hpp` | Per-batch conversion to the target tier's representation |
+| `src/sirius_context.cpp` | `attach_remote_spill()`, REMOTE removal drain at shutdown |
 | `src/memory/defragmenter_oom_policy.hpp` | Pool defragmentation policy |
 | `src/memory/defragmenter_oom_policy.cpp` | Fragmentation detection and trimming |
 | `src/pipeline/pipeline_memory_history.hpp` | Per-pipeline memory consumption history |

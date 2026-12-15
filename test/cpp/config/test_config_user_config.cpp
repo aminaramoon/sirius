@@ -81,6 +81,12 @@ TEST_CASE("sirius.memory and sirius.space lists are exclusive", "[config][config
   // Empty lists and a null memory block do not count.
   (void)read_user_config("sirius:\n  memory:\n    gpu: {}\n  space:\n    gpu: []\n");
   (void)read_user_config("sirius:\n  memory: ~\n  space:\n    gpu: [{}]\n");
+  // The remote tier is one of the two descriptions as well, in either form.
+  REQUIRE(read_error("sirius:\n  memory:\n    remote: {}\n  space:\n    gpu: [{}]\n") ==
+          "'sirius': sirius.memory and non-empty sirius.space lists are mutually exclusive");
+  REQUIRE(read_error("sirius:\n  memory:\n    gpu: {}\n  space:\n    remote:\n"
+                     "      - uri_prefix: s3://bucket/spill\n") ==
+          "'sirius': sirius.memory and non-empty sirius.space lists are mutually exclusive");
 }
 
 TEST_CASE("a full dump reads back, also with space lists", "[config][config_user]")
@@ -313,6 +319,11 @@ TEST_CASE("the production settings", "[config][config_user]")
                     "sirius.memory.host.initial_number_pools",
                     "sirius.memory.host.pool_size",
                     "sirius.memory.host.reservation_limit_fraction",
+                    "sirius.memory.remote.capacity_bytes",
+                    "sirius.memory.remote.endpoint",
+                    "sirius.memory.remote.region",
+                    "sirius.memory.remote.remote_id",
+                    "sirius.memory.remote.uri",
                     "sirius.operator_params.concat_batch_bytes",
                     "sirius.operator_params.cross_join_task_bytes",
                     "sirius.operator_params.hash_partition_bytes",

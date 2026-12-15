@@ -66,6 +66,7 @@ set(TEST_SOURCES
     test/cpp/creator/test_admission_clamp.cpp
     test/cpp/downgrade/test_downgrade_executor.cpp
     test/cpp/downgrade/test_downgrade_lifecycle.cpp
+    test/cpp/downgrade/test_downgrade_remote.cpp
     test/cpp/downgrade/test_fs_cache_reclaim.cpp
     test/cpp/downgrade/test_spill_policy.cpp
     test/cpp/exchange/test_distributed_session.cpp

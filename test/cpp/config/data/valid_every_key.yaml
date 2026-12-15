@@ -23,6 +23,16 @@ sirius:
       capacity_bytes: 2TiB
       downgrade_root_dirs: /tmp
       allow_gds: false
+    remote:
+      remote_id: 2
+      uri: S3://spill-bucket/every-key/
+      capacity_bytes: 3TiB
+      endpoint: https://objects.example.test:9000
+      region: eu-west-1
+      signing_mode: header
+      n_reactors: 3
+      staging_bytes: 64MiB
+      shutdown_removal_timeout_ms: 2500
   max_concurrent_queries: 2
   executor:
     task_creator:
@@ -93,6 +103,11 @@ sirius:
         interface: lo
         pin_to_irq_cpus: false
         raise_reactor_priority: true
+        write_part_bytes: 8MiB
+        expect_continue: true
+        continue_timeout_ms: 250
+        complete_timeout_s: 120
+        max_write_connections: 4
         tls:
           ktls: disable
           user_space_rx: library

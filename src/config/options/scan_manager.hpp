@@ -561,6 +561,42 @@ struct rest_options : block_base<rest_options> {
       .describe("raise the scheduling priority of pinned REST reactors")
       .build();
 
+  // -- S3 writes (single PUT / multipart upload through the io context's write API; the REMOTE
+  // spill tier is their user)
+  /// S3's multipart part bounds.
+  config_option<ubytes> write_part_bytes =
+    option<ubytes>("write_part_bytes")
+      .validate(between<ubytes>{ubytes(mebibytes(5)), ubytes(gibibytes(5))})
+      .fallback(ubytes(defaults().write_split_bytes))
+      .describe("size of one multipart upload part")
+      .build();
+  config_option<bool> expect_continue =
+    option<bool>("expect_continue")
+      .fallback(defaults().expect_continue)
+      .describe("send an upload's body only after the store answers 100 Continue")
+      .build();
+  /// 0 = wait for the store's answer.
+  config_option<std::chrono::milliseconds> continue_timeout =
+    option<std::chrono::milliseconds>("continue_timeout_ms")
+      .validate(non_negative<std::chrono::milliseconds>{})
+      .fallback(defaults().continue_timeout)
+      .describe("wait for 100 Continue before sending the body anyway")
+      .build();
+  /// 0 = no limit.
+  config_option<std::chrono::seconds> complete_timeout =
+    option<std::chrono::seconds>("complete_timeout_s")
+      .validate(non_negative<std::chrono::seconds>{})
+      .fallback(std::chrono::seconds(defaults().complete_timeout_s))
+      .describe("timeout of one CompleteMultipartUpload request")
+      .build();
+  /// 0 = every connection of the reactor.
+  config_option<std::size_t> max_write_connections =
+    option<std::size_t>("max_write_connections")
+      .validate(at_most<std::size_t>{4096})
+      .fallback(defaults().max_write_connections)
+      .describe("connections of one REST reactor that writes may hold")
+      .build();
+
   tls_options tls;
 
   auto fields()
@@ -606,6 +642,11 @@ struct rest_options : block_base<rest_options> {
                       topology_nic_binding,
                       pin_to_irq_cpus,
                       raise_reactor_priority,
+                      write_part_bytes,
+                      expect_continue,
+                      continue_timeout,
+                      complete_timeout,
+                      max_write_connections,
                       sub("tls", tls));
   }
 
@@ -621,6 +662,11 @@ struct rest_options : block_base<rest_options> {
         connections != nullptr && queue_depth.get() < 2 * *connections) {
       throw config_error("'" + join_path(path, queue_depth.key()) +
                          "': must be at least 2 * max_connections");
+    }
+    if (auto const* connections = max_connections.get_if();
+        connections != nullptr && max_write_connections.get() > *connections) {
+      throw config_error("'" + join_path(path, max_write_connections.key()) +
+                         "': must be at most max_connections");
     }
   }
 };

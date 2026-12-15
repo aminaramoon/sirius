@@ -133,10 +133,18 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
                                                                           h->initial_pool_threads);
     } else if (auto const* k = std::get_if<cucascade::memory::disk_memory_space_config>(&space)) {
       d("disk.id", k->disk_id)("disk.capacity", k->memory_capacity)("disk.paths", k->mount_paths);
+    } else if (auto const* o = std::get_if<cucascade::memory::remote_memory_space_config>(&space)) {
+      d("remote.id", o->remote_id)("remote.capacity", o->memory_capacity)("remote.prefix",
+                                                                          o->uri_prefix);
     } else {
       d("space", "other");
     }
   }
+  auto const& spill = c.get_remote_spill_config();
+  d("remote.endpoint", spill.endpoint)("remote.region", spill.region)(
+    "remote.signing", spill.signing_mode)("remote.reactors", spill.n_reactors)(
+    "remote.staging", spill.staging_bytes)("remote.removal_timeout",
+                                           spill.shutdown_removal_timeout);
   d("gpus_per_query", c.gpus_per_query())("max_concurrent_queries", c.max_concurrent_queries());
   auto const& creator = c.get_task_creator_config();
   describe_pool(d, "task_creator", creator.thread_pool);
@@ -184,12 +192,14 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
     "rest.min_mtu", r.min_mtu)("rest.mtu_attempts", r.mtu_reject_max_attempts)(
     "rest.rst", r.close_with_rst)("rest.fan_out", r.fan_out)("rest.interface", r.interface)(
     "rest.irq", r.pin_to_irq_cpus)("rest.priority", r.raise_reactor_priority)(
-    "rest.retries", r.max_retry_attempts)("rest.auth_retries", r.max_auth_retry_attempts)(
-    "rest.backoff", r.retry_backoff_base)("rest.jitter", r.retry_jitter)(
-    "rest.retry_after", r.honor_retry_after)("rest.footer", r.footer_probe_bytes)(
-    "rest.list_matches", r.list_max_matches)("rest.list_scanned", r.list_max_scanned)(
-    "rest.footer_inflight", r.footer_resolve_max_inflight)("rest.footer_stash",
-                                                           r.footer_resolve_stash_budget);
+    "rest.write_part", r.write_split_bytes)("rest.expect", r.expect_continue)(
+    "rest.continue", r.continue_timeout)("rest.complete", r.complete_timeout_s)(
+    "rest.write_connections", r.max_write_connections)("rest.retries", r.max_retry_attempts)(
+    "rest.auth_retries", r.max_auth_retry_attempts)("rest.backoff", r.retry_backoff_base)(
+    "rest.jitter", r.retry_jitter)("rest.retry_after", r.honor_retry_after)(
+    "rest.footer", r.footer_probe_bytes)("rest.list_matches", r.list_max_matches)(
+    "rest.list_scanned", r.list_max_scanned)("rest.footer_inflight", r.footer_resolve_max_inflight)(
+    "rest.footer_stash", r.footer_resolve_stash_budget);
   auto const& t = r.tls;
   d("tls.ktls", t.ktls)("tls.rx", t.fallback_rx)("tls.placement", t.placement)(
     "tls.min", t.min_version)("tls.max", t.max_version)("tls.no_pad", t.expect_no_pad)(
@@ -424,7 +434,7 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   auto const c = sirius::parsed_sirius_config::from_file(data_dir() / "valid_every_key.yaml")
                    .resolve(this_machine(), no_nic);
 
-  std::size_t gpus = 0, hosts = 0, disks = 0;
+  std::size_t gpus = 0, hosts = 0, disks = 0, remotes = 0;
   for (auto const& space : c.get_memory_space_configs()) {
     if (auto const* g = std::get_if<cucascade::memory::gpu_memory_space_config>(&space)) {
       ++gpus;
@@ -447,11 +457,26 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
       CHECK(k->memory_capacity == 2 * TiB);
       CHECK(k->mount_paths == "/tmp");
       CHECK_FALSE(k->allow_gds);
+    } else if (auto const* o = std::get_if<cucascade::memory::remote_memory_space_config>(&space)) {
+      ++remotes;
+      CHECK(o->remote_id == 2);
+      CHECK(o->memory_capacity == 3 * TiB);
+      CHECK(o->uri_prefix == "s3://spill-bucket/every-key");  // normalized
+      CHECK(o->io_context == nullptr);                        // attached when Sirius starts
     }
   }
   CHECK(gpus == 1);
   CHECK(hosts >= 1);
   CHECK(disks == 1);
+  CHECK(remotes == 1);
+  auto const& spill = c.get_remote_spill_config();
+  CHECK(spill.endpoint == "https://objects.example.test:9000");
+  CHECK(spill.region == "eu-west-1");
+  REQUIRE(spill.signing_mode.has_value());
+  CHECK(*spill.signing_mode == cucascade::io::object_store_config::signing_mode::header);
+  CHECK(spill.n_reactors == 3);
+  CHECK(spill.staging_bytes == 64 * MiB);
+  CHECK(spill.shutdown_removal_timeout == 2500ms);
   CHECK(c.gpus_per_query() == 1);
   CHECK(c.max_concurrent_queries() == 2);
 
@@ -533,6 +558,11 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK(r.interface == "lo");
   CHECK_FALSE(r.pin_to_irq_cpus);
   CHECK(r.raise_reactor_priority);
+  CHECK(r.write_split_bytes == 8 * MiB);
+  CHECK(r.expect_continue);
+  CHECK(r.continue_timeout == 250ms);
+  CHECK(r.complete_timeout_s == 120);
+  CHECK(r.max_write_connections == 4);
 
   auto const& t = r.tls;
   CHECK(t.ktls == cucascade::io::tls::ktls_mode::disable);
@@ -753,6 +783,24 @@ TEST_CASE("REST limits that depend on a derived value are checked after derivati
   auto const config =
     sirius::create_sirius_config(sirius::config::read_user_config(text), this_machine(), no_nic);
   REQUIRE(config.get_scan_manager_config().rest.max_connections == 50);
+
+  // max_write_connections is bounded by the same derived value: all of it reads, one more fails
+  // when the configuration is resolved, named by its YAML key.
+  auto const with_writers = [&](int writers) {
+    return std::string{text} + "        max_write_connections: " + std::to_string(writers) + "\n";
+  };
+  REQUIRE(sirius::create_sirius_config(
+            sirius::config::read_user_config(with_writers(50)), this_machine(), no_nic)
+            .get_scan_manager_config()
+            .rest.max_write_connections == 50);
+  auto const too_many = resolved([&] {
+    return sirius::create_sirius_config(
+      sirius::config::read_user_config(with_writers(51)), this_machine(), no_nic);
+  });
+  REQUIRE(too_many.error_type == "configuration_input_error");
+  REQUIRE_THAT(
+    too_many.error,
+    Catch::Matchers::StartsWith("'sirius.executor.scan_manager.rest.max_write_connections':"));
 }
 
 TEST_CASE("a NIC MTU above what min_mtu may name derives no check", "[config][config_create]")

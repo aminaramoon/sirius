@@ -47,7 +47,7 @@ graph TD
 ```
 SiriusContext
 ├── sirius_config                       # Configuration (thread counts, memory sizes, operator params)
-├── sirius_memory_reservation_manager   # GPU/Host/Disk memory management via cuCascade
+├── sirius_memory_reservation_manager   # GPU/Host/Disk/Remote memory management via cuCascade
 ├── numa_small_pinned_mr                # Small pinned host allocations, one pool per NUMA node
 ├── data_repository_manager_registry    # One repository manager per query
 ├── query_admission                     # Query/planning/maintenance permits
@@ -142,7 +142,7 @@ A query through Super Sirius follows these steps:
 6. **Scan Phase** — The scan manager drives split providers that pull bytes through the `io_context` (local io_uring, REST for `s3://`) and cuCascade's pinned `fs_cache`; the unified GPU scan source consumes splits and materializes GPU-ready batches into data repositories
 7. **Pipeline Execution** — GPU executor threads pull tasks from the queue, acquire memory reservations, and call `execute()` on every operator in the pipeline (source through sink) on CUDA streams, then call the sink's `sink()` to push results downstream
 8. **Task Creation** — After each task completes, the task creator is notified to schedule downstream consumers based on data availability in ports
-9. **Memory Management** — Downgrade executors monitor memory pressure and spill GPU data to host or disk, and host data to disk, when thresholds are exceeded
+9. **Memory Management** — Downgrade executors monitor memory pressure and spill GPU data to host, disk or a remote object store, and host data to disk or the remote store, when thresholds are exceeded
 10. **Completion** — A query-terminal pipeline signals the completion future when it transitions to finished; the GPU task epilogue may also signal it safely
 11. **Result Extraction** — The main thread extracts the result from the result collector; on the transparent path `PhysicalSiriusExecution` returns it to DuckDB's executor
 

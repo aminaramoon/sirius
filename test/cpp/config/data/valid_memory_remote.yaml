@@ -1,0 +1,8 @@
+# The remote spill tier beside a disk tier: batches spill to host, then disk, then the object store.
+sirius:
+  memory:
+    disk:
+      downgrade_root_dirs: /tmp
+    remote:
+      uri: s3://spill-bucket/sirius
+      region: us-west-2

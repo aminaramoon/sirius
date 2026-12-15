@@ -3,6 +3,7 @@
 
 #include "config/block.hpp"
 #include "config/option.hpp"
+#include "config/options/memory.hpp"
 #include "config/size.hpp"
 #include "config/validators.hpp"
 
@@ -29,6 +30,11 @@ inline const cucascade::memory::host_memory_space_config& host_space_defaults()
 inline const cucascade::memory::disk_memory_space_config& disk_space_defaults()
 {
   static const cucascade::memory::disk_memory_space_config value{};
+  return value;
+}
+inline const cucascade::memory::remote_memory_space_config& remote_space_defaults()
+{
+  static const cucascade::memory::remote_memory_space_config value{};
   return value;
 }
 }  // namespace detail
@@ -172,19 +178,50 @@ struct disk_space_options : block_base<disk_space_options> {
   auto fields() { return field_list(disk_id, mount_path, memory_capacity, allow_gds); }
 };
 
+/// One `sirius.space.remote[]` entry: an object-store spill space, described directly. How it
+/// reaches the store (endpoint, region, reactors, staging) follows sirius.memory.remote's
+/// fallbacks and the object-store configuration.
+struct remote_space_options : block_base<remote_space_options> {
+  config_option<int> remote_id = option<int>("remote_id")
+                                   .validate(non_negative<int>{})
+                                   .fallback(detail::remote_space_defaults().remote_id)
+                                   .describe("identifier of the remote spill space")
+                                   .build();
+  config_option<std::string> uri_prefix =
+    option<std::string>("uri_prefix")
+      .validate(detail::check_remote_uri)
+      .mark_mandatory()
+      .describe("s3://bucket[/prefix] remote spill objects are written under")
+      .build();
+  /// Bounds the spills in flight, not the bytes stored.
+  config_option<ubytes> memory_capacity =
+    option<ubytes>("memory_capacity")
+      .validate(positive<ubytes>{})
+      .fallback(ubytes(detail::remote_space_defaults().memory_capacity))
+      .describe("reservation bound of the remote spill space")
+      .build();
+
+  auto fields() { return field_list(remote_id, uri_prefix, memory_capacity); }
+};
+
 /// `sirius.space`: memory spaces listed one by one (the low-level alternative to sirius.memory).
 /// Any non-empty list replaces the per-tier description and the topology's GPU selection.
 struct space_options : block_base<space_options> {
   std::vector<gpu_space_options> gpu;
   std::vector<host_space_options> host;
   std::vector<disk_space_options> disk;
+  std::vector<remote_space_options> remote;
 
-  auto fields() { return field_list(list("gpu", gpu), list("host", host), list("disk", disk)); }
+  auto fields()
+  {
+    return field_list(
+      list("gpu", gpu), list("host", host), list("disk", disk), list("remote", remote));
+  }
 
   /// Whether any list has an entry.
   [[nodiscard]] bool configured() const noexcept
   {
-    return !gpu.empty() || !host.empty() || !disk.empty();
+    return !gpu.empty() || !host.empty() || !disk.empty() || !remote.empty();
   }
 
   /// Whether every listed GPU space names a nonzero capacity (and at least one is listed).

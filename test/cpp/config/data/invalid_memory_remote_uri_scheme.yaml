@@ -1,0 +1,4 @@
+sirius:
+  memory:
+    remote:
+      uri: https://spill-bucket.s3.amazonaws.com/sirius

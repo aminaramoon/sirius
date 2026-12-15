@@ -572,6 +572,29 @@ class SiriusContext : public ClientContextState {
   void initialize(const sirius::config::user_config& config);
 
   /**
+   * @brief Give every REMOTE memory space that has no io context one, so it becomes a spill
+   *        target.
+   *
+   * initialize() calls this with the object-store configuration set before it
+   * (sirius_config::set_object_store_config()). Call it again once credentials are known, e.g.
+   * when they were not available at startup. One started REST io context
+   * (cucascade::make_remote_io_context) is built from @p object_store and the remote spill
+   * transport settings (sirius_config::get_remote_spill_config(), which override its endpoint,
+   * region and signing mode), and shared by the spaces. A configuration without an access key
+   * and secret key takes both, and the session token, from AWS_ACCESS_KEY_ID /
+   * AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN; half a pair is never completed from the
+   * environment. Without credentials the spaces are left as they are and a warning is logged.
+   * Spaces that already have a context keep it. Thread-safe.
+   *
+   * @param object_store Endpoint, region, credentials and TLS trust; not stored.
+   * @return How many REMOTE spaces have an io context when the call returns.
+   * @throws std::runtime_error before the memory manager exists.
+   * @throws std::invalid_argument / std::system_error from cucascade::make_remote_io_context()
+   *         (a malformed endpoint, staging too small for two upload parts, io_uring unavailable).
+   */
+  std::size_t attach_remote_spill(cucascade::io::object_store_config object_store);
+
+  /**
    * @brief Suppress QueryBegin/QueryEnd side-effects for internal DuckDB connections.
    *
    * Some code paths (e.g. internal metadata lookups, the transparent replan)
@@ -1055,6 +1078,9 @@ class SiriusContext : public ClientContextState {
 
  private:
   void throw_if_not_initialized() const;
+  /// Wait (bounded by remote_spill_config::shutdown_removal_timeout) for the REMOTE spaces'
+  /// pending object removals, then cancel what is left. Called once nothing can spill any more.
+  void drain_remote_removals_for_shutdown() noexcept;
   void rebind_fs_cache_on_host_executors();
   /// Acquire the slot. Errors on same-thread reacquire — a nested acquire on
   /// one thread would otherwise be a silent permanent wait. After acquiring
@@ -1209,6 +1235,8 @@ class SiriusContext : public ClientContextState {
   /// distributed(), created on first use.
   sirius::exchange::distributed_session& distributed_session_for_use();
   std::mutex distributed_create_mutex_;
+  /// Serializes attach_remote_spill(), so concurrent calls build one io context.
+  std::mutex remote_spill_attach_mutex_;
   /// The session behind distributed(). It stays until this context is destroyed, so after the
   /// first distributed use each execution window takes the session's lock twice: when its query
   /// work retires and when the window ends. terminate() shuts its exchange down before the memory

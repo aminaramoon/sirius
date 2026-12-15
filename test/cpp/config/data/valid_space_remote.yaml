@@ -1,0 +1,17 @@
+# The low-level form of the remote spill tier: spaces listed by URI prefix. How they reach the
+# store (endpoint, region, reactors, staging) keeps the fallbacks of sirius.memory.remote.
+sirius:
+  space:
+    gpu:
+      - device_id: 0
+        memory_capacity: 1073741824
+    host:
+      - numa_id: -1
+        memory_capacity: 1073741824
+        initial_number_pools: 2
+    remote:
+      - remote_id: 0
+        uri_prefix: s3://spill-bucket/sirius/a
+      - remote_id: 1
+        uri_prefix: s3://spill-bucket/sirius/b
+        memory_capacity: 8GiB

@@ -10,7 +10,7 @@ The `sirius_config` class is the configuration the engine runs with: what the us
 resolved against this machine's hardware. It provides:
 
 - Hardware topology (GPU count, NUMA layout)
-- Memory space configurations (GPU, Host, Disk)
+- Memory space configurations (GPU, Host, Disk, Remote)
 - Thread pool configs for all executor types
 - Operator parameters (batch sizes, limits)
 - Telemetry options
@@ -204,6 +204,10 @@ sirius:
       downgrade_stop_fraction: 0.6
     host: { capacity_bytes: 25GB, initial_number_pools: 50, pool_size: 512, block_size: 1048576 }
     disk: { disk_id: 0, capacity_bytes: 1000000000000, downgrade_root_dirs: "/tmp/sirius_disk_memory" }
+    remote:
+      uri: ""                      # Empty = disabled; enable with s3://bucket/spill-prefix
+      n_reactors: 2                # Per GPU
+      staging_bytes: 256Mi         # Per reactor
   executor:
     scan_manager:
       num_threads: 4
@@ -237,7 +241,7 @@ sirius:
 
 ## Memory Configuration
 
-Sirius uses cuCascade for tiered memory management across GPU, Host (pinned), and Disk tiers. The `memory` section provides a high-level interface that maps to cuCascade's underlying memory space configs.
+Sirius uses cuCascade for tiered memory management across GPU, Host (pinned), Disk, and optional Remote (S3 object store) tiers. The `memory` section provides a high-level interface that maps to cuCascade's underlying memory space configs.
 
 ### Topology
 
@@ -274,7 +278,7 @@ Controls pinned host memory pools. One pool group is created per NUMA node (auto
 | `capacity_bytes` | bytes (**> 0**) | — | Pinned host memory capacity **per NUMA node** as absolute bytes, allocated with `cudaMallocHost`. Mutually exclusive with `capacity_fraction`; configuration loading rejects both when both values are non-null. |
 | `reservation_limit_fraction` | double (0,1] | 1.0 | Fraction of host capacity that can be reserved. Mutually exclusive with `reservation_limit_bytes`; configuration loading rejects both when both values are non-null. |
 | `reservation_limit_bytes` | bytes | — | Absolute reservation limit. Mutually exclusive with `reservation_limit_fraction`; configuration loading rejects both when both values are non-null. |
-| `downgrade_trigger_fraction` | double (0,1] | 0.9 | Start HOST memory reclamation above this fraction. Must be greater than `downgrade_stop_fraction`. File-cache reclaim needs no DISK tier and only frees cache memory above the prefetch reservation; spilling HOST repository data requires configured `downgrade_root_dirs`. |
+| `downgrade_trigger_fraction` | double (0,1] | 0.9 | Start HOST memory reclamation above this fraction. Must be greater than `downgrade_stop_fraction`. File-cache reclaim needs no storage tier and only frees cache memory above the prefetch reservation; spilling HOST repository data requires a DISK space (`downgrade_root_dirs`) or a usable REMOTE space. |
 | `downgrade_stop_fraction` | double (0,1] | 0.8 | Stop evicting when reserved memory drops to this fraction. Must be less than `downgrade_trigger_fraction`; configuration loading rejects an invalid pair. |
 | `block_size` | bytes (**> 0**) | 1Mi | Size of each allocation block in the pool. Larger blocks reduce allocation overhead but waste memory on small allocations. |
 | `pool_size` | int (**> 0**) | 128 | Number of blocks per pool. Total pool capacity = `block_size × pool_size`. |
@@ -313,6 +317,66 @@ reactor YAML settings, and no backend registration is required. `sirius.executor
 reactor counts and cache settings configure independent scan contexts, not this spill
 default. The removed kvikIO backend is not available for reads or writes.
 
+### Remote Memory (`sirius.memory.remote`)
+
+Controls the optional `REMOTE` spill tier, backed by an S3-compatible object store. It is
+**disabled by default** (empty `uri`). The URI names the bucket and an optional key prefix
+(`s3://bucket[/prefix]`); the service address belongs in `endpoint`, not in `uri`.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `remote_id` | int (**>= 0**) | 0 | Identifier for the remote space. |
+| `uri` | string | "" | `s3://bucket[/prefix]` spill objects are written under. Empty disables the tier. The scheme is matched case-insensitively and trailing slashes are dropped. |
+| `capacity_bytes` | bytes (**> 0**) | 1 PiB | Bound on reservations / in-flight conversions, **not a quota on stored objects**. |
+| `endpoint` | string | "" | `http(s)://host[:port]`, without a path, query or credentials. Overrides the object-store configuration's endpoint. Empty: that endpoint, else `https://s3.<region>.amazonaws.com`. |
+| `region` | string | "" | Signing region. Overrides the object-store configuration's region. Empty: that region, then `AWS_REGION`, then `AWS_DEFAULT_REGION`, then `us-east-1`. |
+| `signing_mode` | enum: `presigned`, `header` | object-store configuration's (`presigned`) | SigV4 in the URL query or in signed headers; see the [object-store config](#scan_managerobject_store--programmatic-s3-config-ioobject_store_confighpp). |
+| `n_reactors` | int (**1..64**) | 2 | REST reactors of the remote tier **per GPU** Sirius uses, separate from the scan reactors (`rest_n_reactors`). |
+| `staging_bytes` | bytes (**>= 1Mi**) | 256Mi | Pinned host memory **per reactor** for the upload parts being assembled, used in whole MiB. `n_reactors × staging_bytes` must hold at least two parts of `executor.scan_manager.rest.write_part_bytes`; the loader rejects a smaller budget. |
+| `shutdown_removal_timeout_ms` | duration (ms, **>= 0**) | 10000 | Longest a database close or failed startup waits for pending spill-object deletions before cancelling them. `0` cancels at once. |
+
+`remote_id`, `uri`, `capacity_bytes`, `endpoint` and `region` are production keys; the rest
+are tuning keys.
+
+**Credentials are never read from YAML.** They come from one of two places:
+
+- an in-memory `cucascade::io::object_store_config`, set with
+  `sirius_config::set_object_store_config()` before `SiriusContext::initialize()` (it survives
+  the configuration `initialize()` resolves) or passed to
+  `SiriusContext::attach_remote_spill()` afterwards;
+- the environment: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and the optional
+  `AWS_SESSION_TOKEN`, read only when the object-store configuration sets neither key. Half an
+  identity is never completed from the environment.
+
+There is no AWS profile, STS or IMDS lookup, and no credential refresh. DuckDB's SecretManager
+is not consulted: `CREATE SECRET` supplies scan credentials only.
+
+At initialization Sirius builds **one** started REST `ioctx` and attaches it to every REMOTE
+space. The context takes the scan manager's REST transport and TLS settings
+(`executor.scan_manager.rest`, including the
+[S3 write keys](#scan_managerrest--rest--s3-backend-iorestconfighpp)), runs its own reactors
+for the GPUs Sirius uses, and owns its own staging: it shares no reactors, connections or
+pinned memory with the scan contexts. Without credentials the spaces stay without a context, a
+warning says remote spill is disabled, and initialization continues;
+`attach_remote_spill()` attaches the context later, once credentials are known, and returns
+the number of REMOTE spaces that have one. A context that cannot be built (an endpoint the
+transport rejects, staging that does not fit) fails initialization.
+
+GPU- and HOST-source downgrade workers consider REMOTE spaces **after DISK spaces, and only
+those with a context attached**. REMOTE works without a DISK tier. DISK data is never demoted
+to REMOTE, and a batch that is already Simpatico-compressed is never spilled there; REMOTE
+holds raw GPU or HOST representations. See
+[Memory Management](memory-management.md#remote-io-and-ownership).
+
+Releasing a remote representation queues the deletion of its object. Database close and a
+failed startup wait for those deletions for at most `shutdown_removal_timeout_ms` and cancel
+the rest, which then stay in the bucket. So do the objects and multipart uploads a crash
+leaves behind, and the object of a spill whose commit lost its answer (cuCascade writes that
+batch again under a new key and never deletes the old one). No startup or shutdown sweep
+reclaims them: **configure a lifecycle expiry for the spill prefix and
+`AbortIncompleteMultipartUpload` on the bucket**, with an expiry longer than the longest a live
+spill can last.
+
 ### Input-table compression (`sirius.compression`)
 
 Simpatico compression is enabled by default when `pin_table` caches input tables on
@@ -340,7 +404,7 @@ With spill compression on, a GPU batch the downgrade executor moves to the host 
 stored Simpatico-compressed and decoded on its way back to the GPU. Plans are chosen per column
 from its type (see [Memory Management](memory-management.md#spill-compression)); no plan files are
 involved. A batch that does not qualify, saves too little, or fails to encode spills
-uncompressed. Compressed DISK spills use the same per-space ioctx as raw spills, with
+uncompressed, and so does every batch that goes to the REMOTE tier. Compressed DISK spills use the same per-space ioctx as raw spills, with
 unchanged `.hpln` layout. This I/O transport change does not change the settings below or
 the process-wide SQL `spill_compression` semantics.
 
@@ -366,6 +430,9 @@ Each memory tier uses a trigger/stop threshold pair to control data eviction:
 - Above `downgrade_trigger`: actively evict data to the next lower tier
 - Above `reservation_limit`: new reservations are denied (triggers OOM retry)
 
+A GPU space evicts to HOST, then DISK, then REMOTE; a HOST space to DISK, then REMOTE. A REMOTE
+space is a target only while it has an I/O context, and DISK data is never demoted to REMOTE.
+
 The gap between `trigger` and `stop` prevents oscillation — without it, evicting one batch could drop below trigger, then the next allocation re-triggers eviction.
 Configuration loading enforces `0 < downgrade_stop_fraction < downgrade_trigger_fraction <= 1`
 for both the high-level and low-level GPU and host surfaces. Missing or explicit-null
@@ -375,10 +442,9 @@ members retain their surface defaults before the pair is validated.
 
 > **Mutually exclusive with configured `sirius.memory` sub-blocks.** `sirius.space` is a low-level
 > alternative that declares individual memory spaces directly, bypassing the high-level
-> `sirius.memory` configurator. If any `sirius.space.{
-  gpu, host, disk}` list is non-empty, the
-> configuration loader rejects a simultaneous non-null `sirius.memory.{
-  gpu, host, disk}` sub-block
+> `sirius.memory` configurator. If any `sirius.space.{gpu, host, disk, remote}` list is non-empty,
+> the configuration loader rejects a simultaneous non-null
+> `sirius.memory.{gpu, host, disk, remote}` sub-block
 > instead of silently ignoring it. A null memory sub-block is absent; a non-null mapping selects
 > the high-level path even when the mapping is empty or its individual values are null. Empty
 > `sirius.space` lists do not select the low-level path. This path is generally reserved for
@@ -426,6 +492,23 @@ Each tier is a **YAML sequence** of space configs. Byte fields accept suffixes; 
 These spaces use the same [lazy DISK I/O default](#disk-memory-siriusmemorydisk),
 independent of the scan contexts; the low-level YAML surface adds no I/O selection knobs.
 
+#### `sirius.space.remote[]` — one entry per remote spill space
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `remote_id` | int (**>= 0**) | 0 | Identifier for the remote space. |
+| `uri_prefix` | string | — (**required**) | `s3://bucket[/prefix]` of the space's spill objects. Unlike `memory.remote.uri`, an empty value is an error. |
+| `memory_capacity` | bytes (**> 0**) | 1 PiB | Reservation / in-flight conversion bound, not a stored-object quota. |
+
+These spaces follow the same [credential, attachment and lifecycle rules](#remote-memory-siriusmemoryremote)
+and share one I/O context. Because `sirius.memory.remote` cannot be set next to them, the
+transport keys there (`endpoint`, `region`, `signing_mode`, `n_reactors`, `staging_bytes`,
+`shutdown_removal_timeout_ms`) keep their defaults, and the endpoint, region and signing mode
+come from the programmatic object-store configuration or the AWS environment. From C++,
+`SiriusContext::get_config().set_remote_spill_config()` after `initialize()` changes them for a
+context attached later (`attach_remote_spill()`, when initialization found no credentials) and
+for the shutdown wait; a context that is already attached keeps its settings.
+
 ```yaml
 sirius:
 #NOTE : do NOT also configure sirius.memory — the loader rejects both paths together.
@@ -436,6 +519,8 @@ sirius:
       - { numa_id: 0, memory_capacity: 32Gi, block_size: 1Mi, pool_size: 128 }
     disk:
       - { disk_id: 0, mount_path: /tmp/sirius_disk_memory, memory_capacity: 1Ti }
+    remote:
+      - { remote_id: 0, uri_prefix: "s3://my-spill-bucket/sirius", memory_capacity: 64Ti }
 ```
 
 ## Executor Configuration
@@ -493,8 +578,8 @@ charged to its HOST space only while the cache holds it, and every reclaimed chu
 back. The bound is a snapshot: a concurrent cache evictor can return the overflow first, and the
 pass then dips into the floor by up to that amount (see [Scan](scan.md#host-downgrade-reclaim)).
 Reclaim performs no disk writes
-and needs no DISK tier. Without DISK, a HOST executor has nothing to convert repository batches
-or queued tasks into, so it runs only the two cache passes. If its cache holds nothing above the
+and needs no DISK tier. Without DISK or a REMOTE space with an I/O context, a HOST executor has
+nothing to convert repository batches or queued tasks into, so it runs only the two cache passes. If its cache holds nothing above the
 floor, it backs off like any other non-viable executor. If the cache holds overflow but a
 monitor request frees nothing (every chunk above the floor is pinned by a reader or still
 loading), the monitor waits before its next request: the wait starts at `monitor_period` and
@@ -665,7 +750,9 @@ and cuCascade's user-space TLS record layer otherwise. It requires Linux 6.1+ wi
 usable io_uring, for plain HTTP endpoints too: a container seccomp policy or
 `kernel.io_uring_disabled` makes S3 unavailable, and there is no alternate
 transport. kTLS additionally needs the `tls` kernel module; without it,
-`tls.ktls: prefer` (the default) falls back to user space.
+`tls.ktls: prefer` (the default) falls back to user space. The same transport also
+writes: single PUT or multipart upload through the ioctx write API, committed on flush.
+Scans only read; [REMOTE spills](#remote-memory-siriusmemoryremote) write.
 
 TLS trust is supplied by the resolved `object_store_config`: its
 `ca_bundle_path` and `tls_verify` are applied to transport as well as signing.
@@ -684,11 +771,11 @@ Sirius sets no transport defaults of its own: every default below is cuCascade's
 `rest::config` default (the exceptions are `n_max_concurrent_scans`, `min_mtu` and
 `max_connections`, which Sirius derives). Each key is range-checked when the config loads, as
 are the cross-field rules that need no derived value (`max_segment_bytes` against
-`min_segment_bytes`, the TLS version bounds and session-cache rule, and `queue_depth` against a
-`max_connections` the file names), each naming the offending key. Once the derived values are in
-place, the resolved block is checked with cuCascade's own `rest::config::validate()`, so
-`queue_depth` against a derived `max_connections` fails when the configuration is resolved. Sirius
-hands the resolved
+`min_segment_bytes`, the TLS version bounds and session-cache rule, and `queue_depth` and
+`max_write_connections` against a `max_connections` the file names), each naming the offending
+key. Once the derived values are in place, the resolved block is checked with cuCascade's own
+`rest::config::validate()`, so `queue_depth` or `max_write_connections` against a derived
+`max_connections` fails when the configuration is resolved. Sirius hands the resolved
 `rest::config` to cuCascade inside a `rest_reactor::reactor_context`, which is
 non-copyable and shared by the pool's reactors through a `shared_ptr`.
 
@@ -697,13 +784,13 @@ non-copyable and shared by the pool's reactors through a `shared_ptr`.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `n_max_concurrent_scans` | int (**>= 0**) | max(8, 2 × `pipeline.num_threads`) | Readahead budget the REST backend publishes, which an unset `max_readahead_scans` defers to. Unset derives it from the pipeline pool, since several splits per pipeline thread give an object-store prefetch time to land; an explicit value wins. |
-| `request_timeout_s` | duration (s, **>= 0**) | 30 | Whole-exchange timeout of one control-plane request (HEAD / LIST / footer probe / warm-up); retries can extend a call's total time. Also the base of the presigned-URL TTL (this value plus 60 s). `0` = no limit on control requests, and presigned URLs then live 300 s. Data GETs use the stall detector instead. |
-| `stall_speed_limit_bytes` | bytes (per second, **>= 0**) | 65536 | Stall detector for data GETs: a transfer that received fewer than `stall_speed_limit_bytes` × `stall_time_s` bytes during the last `stall_time_s` seconds fails and is retried. `0` disables the detector. |
+| `request_timeout_s` | duration (s, **>= 0**) | 30 | Whole-exchange timeout of one control-plane request (HEAD / LIST / footer probe / warm-up, and the S3 write calls CreateMultipartUpload / AbortMultipartUpload); retries can extend a call's total time. Also the base of the presigned-URL TTL (this value plus 60 s). `0` = no limit on control requests, and presigned URLs then live 300 s. Data GETs, PUTs and UploadParts use the stall detector instead; CompleteMultipartUpload uses `complete_timeout_s`. |
+| `stall_speed_limit_bytes` | bytes (per second, **>= 0**) | 65536 | Stall detector for data requests (GET, PUT, UploadPart): a transfer that moved fewer than `stall_speed_limit_bytes` × `stall_time_s` bytes, sent or received, during the last `stall_time_s` seconds fails and is retried. `0` disables the detector. |
 | `stall_time_s` | duration (s, **>= 0**) | 30 | Window of the stall detector; `0` disables it. |
 | `retry_backoff_base_ms` | duration (ms, **>= 0**) | 50 | Base of the exponential backoff between retries. |
 | `retry_jitter_ms` | duration (ms, **>= 0**) | 50 | Random jitter added to each retry backoff. |
 | `max_retry_attempts` | int (**>= 1**) | 10 | Attempt budget (the first attempt included) for transient transport failures and HTTP 408/429/500/502/503/504; `1` = no retry. |
-| `max_auth_retry_attempts` | int (**>= 1**) | 3 | Async data attempt budget for HTTP 403 (an expired presigned URL); each attempt re-authorizes. Kept low so a genuine AccessDenied fails fast. Control requests treat 403 as terminal. |
+| `max_auth_retry_attempts` | int (**>= 1**) | 3 | Attempt budget of data requests (GET, PUT, UploadPart) for HTTP 403 (an expired presigned URL); each attempt re-authorizes, and a part's body is re-sent. Kept low so a genuine AccessDenied fails fast. Control requests (HEAD, LIST, CreateMultipartUpload, CompleteMultipartUpload, AbortMultipartUpload) treat 403 as terminal. |
 | `honor_retry_after` | bool | true | Wait a numeric `Retry-After` instead of the backoff. |
 | `footer_probe_bytes` | bytes (**<= 1Gi**) | 512Ki | Suffix-range window for the parquet footer probe. Must cover the footer, so err large. |
 | `list_max_matches` | int (**> 0**) | 100000 | Cap on files a glob/listing may accumulate (throws "narrow the glob prefix", never truncates). |
@@ -786,6 +873,25 @@ a REST reactor binds its socket to the selected NIC's source IP address.
 The host must already have source-based routes that can reach the object-store endpoint from the
 selected addresses. Binding requires no elevated privileges and does not change host networking.
 By default, sockets are not source-bound and the kernel routes them as before.
+
+**S3 writes**
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `write_part_bytes` | bytes (**5Mi..5Gi**) | 16Mi | S3 multipart part size (cuCascade's `write_split_bytes`), rounded down to the write granule; writes are cut at its multiples, so one write never spans two parts. An object of at most one part is a single PUT. An open whose size hint needs more than 10000 parts uses a multiple of it. A part being assembled pins one buffer of this size from the context's staging until it is uploaded or flushed. Applies to ioctx writes only, not to scan GETs. |
+| `expect_continue` | bool | false | Send PUT / UploadPart / CompleteMultipartUpload bodies only after `100 Continue`: an early 4xx / 5xx then costs no body bytes and keeps its `Retry-After`, at one round trip per request. |
+| `continue_timeout_ms` | duration (ms, **>= 0**) | 1000 | With `expect_continue`, send the body anyway when the server answered nothing for this long (a server that ignores `Expect`). `0` = wait for the answer. |
+| `complete_timeout_s` | duration (s, **>= 0**) | 300 | Whole-request bound of CompleteMultipartUpload; S3 may assemble a large object for minutes while it trickles whitespace, so neither the stall detector nor `request_timeout_s` applies. `0` = no limit. |
+| `max_write_connections` | int (**0..`max_connections`**, at most 4096) | 0 | Connections of one reactor that write requests may hold at once, so the rest stay free for reads sharing the pool. `0` = all of `max_connections`. |
+
+Scans only read. The write keys take effect in the context that serves
+[REMOTE spills](#remote-memory-siriusmemoryremote), which is built from this block. A write is
+committed by the object's flush (the remaining parts, then CompleteMultipartUpload, or one
+PUT); an object destroyed uncommitted aborts its upload. A conditional commit that lost its
+answer reports "commit outcome unknown" rather than a false success or a false `file_exists`.
+Write requests are signed afresh per attempt and retried like reads (`max_retry_attempts`,
+backoff, `honor_retry_after`). cuCascade's `docs/io/rest-transport.md` ("Writes") describes the
+protocol in full.
 
 The remaining `rest::config` fields — `max_recv_iovecs`, `recv_waitall`, `sqpoll`,
 `single_issuer`, `defer_taskrun`, `register_ring_fd`, `iowq_max_bound`,
@@ -1053,6 +1159,10 @@ This is a C++ configuration reference, **not a YAML block**.
 over this fallback; an invalid matching secret is an error, not a reason to fall
 back. See [S3 authorization](scan.md#s3--object-store-backend).
 
+The same programmatic config, or the AWS environment variables, also supplies the credentials
+of **REMOTE spilling**, which never resolves SQL secrets; see
+[Remote Memory](#remote-memory-siriusmemoryremote).
+
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `endpoint` | string | "" | S3 endpoint URL, including `http://` or `https://`. Input paths remain `s3://bucket/key`; raw HTTP(S) input URLs are unsupported. |
@@ -1129,7 +1239,7 @@ devices; independent background placement could conflict with a task's already s
 
 ### Programmatic S3 credentials
 
-S3 credentials are not YAML-loadable. Use `CREATE SECRET (TYPE SIRIUS_S3, ...)` for SQL-managed credentials, or set an in-memory `io::object_store_config` through `sirius_config::set_object_store_config()` before initializing the scan manager. A matching secret takes precedence over this programmatic fallback. YAML containing `sirius.executor.scan_manager.object_store` is rejected.
+S3 credentials are not YAML-loadable. Use `CREATE SECRET (TYPE SIRIUS_S3, ...)` for SQL-managed credentials, or set an in-memory `io::object_store_config` through `sirius_config::set_object_store_config()` before initializing the scan manager. A matching secret takes precedence over this programmatic fallback. YAML containing `sirius.executor.scan_manager.object_store` is rejected. REMOTE spilling takes its credentials from the same programmatic config, or from `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` when it sets neither key, and never from a SQL secret; `SiriusContext::attach_remote_spill()` supplies them after initialization. See [Remote Memory](#remote-memory-siriusmemoryremote).
 
 ## Operator Parameters
 
@@ -1780,7 +1890,10 @@ When `LOAD sirius` cannot load a CUDA backend, the loader registers `gpu_executi
 
 | File | Purpose |
 |------|---------|
-| `src/sirius_config.hpp` | Config class, operator_params, thread pool configs |
+| `src/sirius_config.hpp` | Config class, operator_params, thread pool configs, `remote_spill_config` |
+| `src/config/options/memory.hpp`, `src/config/options/space.hpp` | YAML schema of `sirius.memory` (including `remote`) and `sirius.space` (including `remote[]`) |
+| `src/sirius_context.cpp` | `attach_remote_spill()`: REMOTE credentials and the shared REMOTE I/O context; removal drain at shutdown |
+| `cucascade/include/cucascade/cudf/remote_io_context.hpp` | REMOTE REST context options and factory |
 | `src/config.hpp` | Static config flags |
 | `src/sirius_extension.cpp` | SET variable registration |
 | `src/scan_manager/config.hpp` | Scan manager config (thread pool, IO reactors, readahead, object store) |

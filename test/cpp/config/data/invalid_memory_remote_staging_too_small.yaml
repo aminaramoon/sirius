@@ -1,0 +1,7 @@
+# One 16 MiB staging block set cannot hold two upload parts of the default 16 MiB.
+sirius:
+  memory:
+    remote:
+      uri: s3://spill-bucket/sirius
+      n_reactors: 1
+      staging_bytes: 16MiB

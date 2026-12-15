@@ -27,11 +27,14 @@
 #include "output/parquet_spec.hpp"
 #include "scan_manager/config.hpp"
 
+#include <cucascade/io/object_store_config.hpp>
 #include <cucascade/memory/config.hpp>
 #include <cucascade/memory/net_topology.hpp>
 #include <cucascade/memory/topology_discovery.hpp>
 
+#include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -636,6 +639,27 @@ using rest_reactor_cpu_planner =
   std::vector<int> const& allowed,
   std::span<exec::thread_pool_config* const> pools);
 
+/// How the REMOTE spill spaces reach their object store (the transport keys of
+/// `sirius.memory.remote`). Credentials and TLS trust are not part of it: they come from the
+/// object-store configuration (sirius_config::set_object_store_config()) or the AWS environment,
+/// never from a configuration file.
+struct remote_spill_config {
+  /// `http(s)://host[:port]`. Empty: the object-store configuration's endpoint, else AWS's for
+  /// the region.
+  std::string endpoint;
+  /// Empty: the object-store configuration's region, else AWS_REGION / AWS_DEFAULT_REGION, else
+  /// us-east-1.
+  std::string region;
+  /// Unset: the object-store configuration's signing mode.
+  std::optional<cucascade::io::object_store_config::signing_mode> signing_mode;
+  /// REST reactors for each GPU Sirius uses.
+  std::size_t n_reactors{2};
+  /// Pinned host staging for the upload parts being assembled: n_reactors times this in total.
+  std::size_t staging_bytes{256UL << 20};
+  /// How long shutdown waits for pending object removals before cancelling them.
+  std::chrono::milliseconds shutdown_removal_timeout{10000};
+};
+
 struct sirius_config {
   sirius_config()  = default;
   ~sirius_config() = default;
@@ -675,8 +699,22 @@ struct sirius_config {
   void set_scan_manager_config(scan_manager::scan_manager_config config) noexcept;
 
   /// Set the in-memory S3 fallback. Credentials are never loaded from YAML.
-  /// Set this before initializing consumers of the scan-manager configuration.
+  /// Set this before initializing consumers of the scan-manager configuration. One set before
+  /// SiriusContext::initialize() is kept, and is what the REMOTE spill spaces sign with.
   void set_object_store_config(cucascade::io::object_store_config config) noexcept;
+
+  /// How the REMOTE spill spaces reach their object store (`sirius.memory.remote`).
+  [[nodiscard]] const remote_spill_config& get_remote_spill_config() const noexcept
+  {
+    return _remote_spill_config;
+  }
+
+  /// Replace the REMOTE spill transport settings; takes effect for io contexts attached later
+  /// (SiriusContext::initialize() or SiriusContext::attach_remote_spill()).
+  void set_remote_spill_config(remote_spill_config config) noexcept
+  {
+    _remote_spill_config = std::move(config);
+  }
 
   [[nodiscard]] const exec::thread_pool_config& get_gpu_pipeline_executor_config() const noexcept;
 
@@ -770,6 +808,7 @@ struct sirius_config {
   /// Query admission limit (`sirius.max_concurrent_queries`).
   int _max_concurrent_queries{1};
   scan_manager::scan_manager_config _scan_manager_config{};
+  remote_spill_config _remote_spill_config{};
   exec::thread_pool_config _gpu_pipeline_executor_config{
     .num_threads = exec::default_gpu_pipeline_num_threads, .thread_name_prefix = "gpu_pipeline"};
   exec::downgrade_executor_config _downgrade_executor_config;

@@ -9,6 +9,7 @@
 
 #include <cucascade/memory/config.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -214,6 +215,113 @@ TEST_CASE("space lists describe memory spaces one by one", "[config][config_memo
 
   REQUIRE(read_error("sirius:\n  space:\n    gpu: {device_id: 0}\n") ==
           "'sirius.space.gpu': expected a sequence, got a mapping");
+}
+
+TEST_CASE("the remote spill tier is off until it names a URI", "[config][config_memory][remote]")
+{
+  using namespace std::chrono_literals;
+  using signing = cucascade::io::object_store_config::signing_mode;
+
+  auto const defaults = read("sirius: {}\n");
+  auto const& off     = defaults.memory.remote;
+  REQUIRE_FALSE(defaults.memory.configured());
+  REQUIRE(off.remote_id.get() == 0);
+  REQUIRE(off.uri.get().empty());
+  REQUIRE(off.capacity_bytes.get() == ubytes(cucascade::memory::unbounded_remote_capacity));
+  REQUIRE(off.endpoint.get().empty());
+  REQUIRE(off.region.get().empty());
+  REQUIRE_FALSE(off.signing_mode.has_value());
+  REQUIRE(off.n_reactors.get() == 2);
+  REQUIRE(off.staging_bytes.get() == 256_MiB);
+  REQUIRE(off.shutdown_removal_timeout.get() == 10s);
+
+  auto const root    = read(R"(sirius:
+  memory:
+    remote:
+      remote_id: 3
+      uri: s3://spill-bucket/sirius
+      capacity_bytes: 2 TiB
+      endpoint: https://s3.example.test:9000
+      region: us-west-2
+      signing_mode: header
+      n_reactors: 4
+      staging_bytes: 64 MiB
+      shutdown_removal_timeout_ms: 0
+)");
+  auto const& remote = root.memory.remote;
+  REQUIRE(root.memory.configured());
+  REQUIRE(remote.remote_id.get() == 3);
+  REQUIRE(remote.uri.get() == "s3://spill-bucket/sirius");
+  REQUIRE(remote.capacity_bytes.get() == 2_TiB);
+  REQUIRE(remote.endpoint.get() == "https://s3.example.test:9000");
+  REQUIRE(remote.region.get() == "us-west-2");
+  REQUIRE(remote.signing_mode.get() == signing::header);
+  REQUIRE(remote.n_reactors.get() == 4);
+  REQUIRE(remote.staging_bytes.get() == 64_MiB);
+  REQUIRE(remote.shutdown_removal_timeout.get() == 0ms);
+  // An empty block names the tier without turning it on.
+  REQUIRE(read("sirius:\n  memory:\n    remote: {}\n").memory.configured());
+}
+
+TEST_CASE("the remote spill tier rejects what cuCascade cannot use",
+          "[config][config_memory][remote]")
+{
+  auto const rejects = [](std::string_view line, std::string_view key, std::string_view reason) {
+    auto const error =
+      read_error("sirius:\n  memory:\n    remote:\n      " + std::string(line) + "\n");
+    INFO(error);
+    REQUIRE(error.starts_with("'sirius.memory.remote." + std::string(key) + "': "));
+    REQUIRE(error.find(reason) != std::string::npos);
+  };
+  rejects("remote_id: -1", "remote_id", "must not be negative");
+  rejects("uri: http://bucket/prefix", "uri", "");
+  rejects("uri: s3://", "uri", "");
+  rejects("uri: s3://user@bucket/prefix", "uri", "");
+  rejects("uri: 's3://bucket/a b'", "uri", "");
+  rejects("capacity_bytes: 0", "capacity_bytes", "must be greater than zero");
+  rejects("endpoint: s3.example.test", "endpoint", "must start with http:// or https://");
+  rejects("endpoint: https://key:secret@s3.example.test", "endpoint", "URL credentials");
+  rejects("endpoint: https://s3.example.test/bucket", "endpoint", "without a path or query");
+  rejects("endpoint: 'https://'", "endpoint", "has no host");
+  rejects("signing_mode: sigv2", "signing_mode", "");
+  rejects("n_reactors: 0", "n_reactors", "must be between 1 and 64");
+  rejects("staging_bytes: 512 KiB", "staging_bytes", "must be at least");
+  rejects("shutdown_removal_timeout_ms: -1", "shutdown_removal_timeout_ms", "must not be negative");
+  // Credentials are never read from a configuration file.
+  for (std::string_view secret : {"access_key: AKIA", "secret_key: s3cr3t", "session_token: t"}) {
+    auto const error =
+      read_error("sirius:\n  memory:\n    remote:\n      " + std::string(secret) + "\n");
+    INFO(error);
+    REQUIRE(error.find("sirius.memory.remote") != std::string::npos);
+  }
+}
+
+TEST_CASE("remote spaces are listed by URI prefix", "[config][config_memory][remote]")
+{
+  auto const root = read(R"(sirius:
+  space:
+    remote:
+      - remote_id: 1
+        uri_prefix: s3://bucket/a
+        memory_capacity: 8 GiB
+      - uri_prefix: s3://bucket/b
+)");
+  REQUIRE(root.space.configured());
+  REQUIRE(root.space.remote.size() == 2);
+  REQUIRE(root.space.remote[0].remote_id.get() == 1);
+  REQUIRE(root.space.remote[0].uri_prefix.get() == "s3://bucket/a");
+  REQUIRE(root.space.remote[0].memory_capacity.get() == 8_GiB);
+  REQUIRE(root.space.remote[1].remote_id.get() == 0);  // cuCascade's defaults
+  REQUIRE(root.space.remote[1].memory_capacity.get() ==
+          ubytes(cucascade::memory::unbounded_remote_capacity));
+
+  REQUIRE(read_error("sirius:\n  space:\n    remote: [{}]\n").find("uri_prefix") !=
+          std::string::npos);
+  REQUIRE(read_error("sirius:\n  space:\n    remote:\n      - uri_prefix: file:///spill\n")
+            .starts_with("'sirius.space.remote[0].uri_prefix': "));
+  REQUIRE(read_error("sirius:\n  space:\n    remote:\n      - uri_prefix: s3://bucket\n"
+                     "        memory_capacity: 0\n")
+            .starts_with("'sirius.space.remote[0].memory_capacity': "));
 }
 
 TEST_CASE("memory blocks write what they read", "[config][config_memory]")

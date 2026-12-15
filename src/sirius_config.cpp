@@ -146,6 +146,8 @@ static std::string rest_yaml_key(std::string_view field)
     {"retry_jitter", "retry_jitter_ms"},
     {"connect_timeout", "connect_timeout_ms"},
     {"dns_ttl", "dns_ttl_s"},
+    {"write_split_bytes", "write_part_bytes"},
+    {"continue_timeout", "continue_timeout_ms"},
     {"tls.fallback_rx", "tls.user_space_rx"},
     {"tls.placement", "tls.recv_placement"},
   };
@@ -290,6 +292,18 @@ struct disk_mem_config {
   }
 };
 
+struct remote_mem_config {
+  int id{0};
+  std::size_t capacity_bytes{cucascade::memory::unbounded_remote_capacity};
+  std::string uri;  // normalized; empty = no REMOTE space
+
+  void setup_configurator(cucascade::memory::reservation_manager_configurator& builder) const
+  {
+    // The io context is attached by SiriusContext::initialize(), once credentials are known.
+    if (!uri.empty()) { builder.add_remote_space(id, uri, capacity_bytes); }
+  }
+};
+
 uint64_t effective_default_batch_size(
   const std::vector<cucascade::memory::memory_space_config>& memory_space_configs)
 {
@@ -329,6 +343,7 @@ struct parsed_sirius_config::Impl {
   gpu_mem_config gpu_cfg;
   host_mem_config host_cfg;
   disk_mem_config disk_cfg;
+  remote_mem_config remote_cfg;
   std::filesystem::path source_path;
   /// What the user configured, read back: user-defined values, fallbacks for the rest.
   config::user_config user;
@@ -510,7 +525,20 @@ try {
   impl->disk_cfg.capacity_bytes      = disk.capacity_bytes.get().count();
   impl->disk_cfg.downgrade_root_dirs = disk.downgrade_root_dirs.get();
   impl->disk_cfg.allow_gds           = disk.allow_gds.get();
-  settings._max_concurrent_queries   = user.max_concurrent_queries.get();
+  auto const& remote                 = user.memory.remote;
+  impl->remote_cfg.id                = remote.remote_id.get();
+  impl->remote_cfg.capacity_bytes    = remote.capacity_bytes.get().count();
+  if (auto const& uri = remote.uri.get(); !uri.empty()) {
+    impl->remote_cfg.uri = cucascade::memory::validate_remote_uri_prefix(uri);
+  }
+  auto& remote_spill    = settings._remote_spill_config;
+  remote_spill.endpoint = remote.endpoint.get();
+  remote_spill.region   = remote.region.get();
+  if (auto const* mode = remote.signing_mode.get_if()) { remote_spill.signing_mode = *mode; }
+  remote_spill.n_reactors               = remote.n_reactors.get();
+  remote_spill.staging_bytes            = remote.staging_bytes.get().count();
+  remote_spill.shutdown_removal_timeout = remote.shutdown_removal_timeout.get();
+  settings._max_concurrent_queries      = user.max_concurrent_queries.get();
 
   // -- executors
   auto const& creator = user.executor.task_creator;
@@ -627,6 +655,11 @@ try {
   rest.topology_nic_binding           = r.topology_nic_binding.get();
   rest.pin_to_irq_cpus                = r.pin_to_irq_cpus.get();
   rest.raise_reactor_priority         = r.raise_reactor_priority.get();
+  rest.write_split_bytes              = r.write_part_bytes.get().count();
+  rest.expect_continue                = r.expect_continue.get();
+  rest.continue_timeout               = r.continue_timeout.get();
+  rest.complete_timeout_s             = static_cast<long>(r.complete_timeout.get().count());
+  rest.max_write_connections          = r.max_write_connections.get();
   impl->explicit_rest_min_mtu         = r.min_mtu.user_defined();
   impl->explicit_rest_max_connections = r.max_connections.user_defined();
 
@@ -769,7 +802,7 @@ try {
 
   settings._parquet_output_compression = user.output.parquet.compression.get();
 
-  // -- memory spaces listed one by one: all GPU, then host, then disk spaces
+  // -- memory spaces listed one by one: all GPU, then host, then disk, then remote spaces
   for (auto const& space : user.space.gpu) {
     cucascade::memory::gpu_memory_space_config cfg;
     cfg.device_id                  = space.device_id.get();
@@ -798,6 +831,13 @@ try {
     cfg.mount_paths     = space.mount_path.get();
     cfg.memory_capacity = space.memory_capacity.get().count();
     cfg.allow_gds       = space.allow_gds.get();
+    settings._memory_space_configs.emplace_back(std::move(cfg));
+  }
+  for (auto const& space : user.space.remote) {
+    cucascade::memory::remote_memory_space_config cfg;
+    cfg.remote_id       = space.remote_id.get();
+    cfg.uri_prefix      = cucascade::memory::validate_remote_uri_prefix(space.uri_prefix.get());
+    cfg.memory_capacity = space.memory_capacity.get().count();
     settings._memory_space_configs.emplace_back(std::move(cfg));
   }
   impl->use_effective_gpu_capacity = settings._memory_space_configs.empty()
@@ -1049,6 +1089,7 @@ try {
   const auto& gpu_cfg                        = impl_->gpu_cfg;
   const auto& host_cfg                       = impl_->host_cfg;
   const auto& disk_cfg                       = impl_->disk_cfg;
+  const auto& remote_cfg                     = impl_->remote_cfg;
   if (settings._memory_space_configs.empty()) {
     cucascade::memory::reservation_manager_configurator builder;
     if (std::holds_alternative<size_t>(topo.num_gpus_or_gpu_ids)) {
@@ -1061,6 +1102,7 @@ try {
     gpu_cfg.setup_configurator(builder);
     host_cfg.setup_configurator(builder);
     disk_cfg.setup_configurator(builder);
+    remote_cfg.setup_configurator(builder);
     if (auto bytes = std::get_if<std::uint64_t>(&gpu_cfg.usage_limit)) {
       // Resolve selected devices through the same configurator before its byte-limit assertion.
       auto capacity_builder = builder;
